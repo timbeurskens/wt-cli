@@ -1,5 +1,7 @@
 //! Modal form state. Text fields use [`tui_input::Input`].
 
+use std::path::PathBuf;
+
 use crossterm::event::{Event, KeyEvent};
 pub use tui_input::Input;
 use tui_input::InputRequest;
@@ -225,6 +227,66 @@ impl NewForm {
     }
 }
 
+/// Fields of the Claude prompt form, in Tab order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ClaudeField {
+    #[default]
+    Prompt,
+    /// New session vs. continuing the previous run's session.
+    Session,
+}
+
+/// Run a Claude Code prompt in one worktree. Keys: Enter runs, Esc cancels;
+/// when the previous run left a session, Tab/Shift-Tab (or Down/Up) switch
+/// between the prompt and the session choice, which Left/Right or Space
+/// toggle.
+#[derive(Debug, Clone)]
+pub struct ClaudeForm {
+    pub key: WorktreeKey,
+    /// Display name of the worktree.
+    pub title: String,
+    /// Directory claude runs in.
+    pub path: PathBuf,
+    pub prompt: Input,
+    /// Session id of the previous run, which can be continued.
+    pub session: Option<String>,
+    /// Continue `session` instead of starting a new one.
+    pub continue_session: bool,
+    pub focus: ClaudeField,
+    /// Validation error from the last submit attempt.
+    pub error: Option<String>,
+}
+
+impl ClaudeForm {
+    /// Empty prompt focused; a new session unless the caller opts in.
+    pub fn new(key: WorktreeKey, title: String, path: PathBuf, session: Option<String>) -> Self {
+        Self {
+            key,
+            title,
+            path,
+            prompt: Input::default(),
+            session,
+            continue_session: false,
+            focus: ClaudeField::Prompt,
+            error: None,
+        }
+    }
+
+    /// Switch focus between the prompt and the session choice (only when a
+    /// session can be continued).
+    pub fn toggle_focus(&mut self) {
+        self.focus = match self.focus {
+            ClaudeField::Prompt if self.session.is_some() => ClaudeField::Session,
+            _ => ClaudeField::Prompt,
+        };
+    }
+
+    /// Session to resume when submitted.
+    pub fn resume(&self) -> Option<String> {
+        self.session.clone().filter(|_| self.continue_session)
+    }
+}
+
 /// Element `step` positions after `current` in `order`, wrapping.
 fn cycle<T: Copy + PartialEq>(order: &[T], current: T, step: usize) -> T {
     let i = order.iter().position(|f| *f == current).unwrap_or(0);
@@ -318,6 +380,29 @@ mod tests {
         assert_eq!(f.tags.value(), "a, b");
         assert_eq!(f.link.value(), "https://x");
         assert_eq!(f.focus, MetaField::Purpose);
+    }
+
+    #[test]
+    fn claude_form_focus_and_resume() {
+        let mut f = ClaudeForm::new(WorktreeKey::Main, "main".into(), PathBuf::from("/r"), None);
+        f.toggle_focus();
+        assert_eq!(f.focus, ClaudeField::Prompt, "no session to choose");
+        f.continue_session = true;
+        assert_eq!(f.resume(), None);
+
+        let mut f = ClaudeForm::new(
+            WorktreeKey::Main,
+            "main".into(),
+            PathBuf::from("/r"),
+            Some("s1".into()),
+        );
+        assert_eq!(f.resume(), None, "new session by default");
+        f.toggle_focus();
+        assert_eq!(f.focus, ClaudeField::Session);
+        f.continue_session = true;
+        assert_eq!(f.resume().as_deref(), Some("s1"));
+        f.toggle_focus();
+        assert_eq!(f.focus, ClaudeField::Prompt);
     }
 
     #[test]

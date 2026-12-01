@@ -63,7 +63,18 @@ const FIELD_DOCS: &[(&str, &str)] = &[
         "recent_commits",
         "Number of recent commits shown in the detail pane.",
     ),
+    (
+        "claude_command",
+        "Claude Code command for prompts run from the TUI (c), may include arguments.\n\
+         wt appends `-p --output-format stream-json --verbose` and passes the prompt\n\
+         on stdin. Headless runs cannot answer permission prompts, so pick a\n\
+         permission mode here, e.g. `claude --permission-mode auto`.",
+    ),
 ];
+
+/// Default [`Config::claude_command`]: file edits are allowed without a
+/// prompt; anything else that needs permission is refused in a headless run.
+pub const DEFAULT_CLAUDE_COMMAND: &str = "claude --permission-mode acceptEdits";
 
 /// Default worktree location template. See [`render_worktree_path`].
 pub const DEFAULT_WORKTREE_PATH: &str = "{repo_parent}/{repo}.worktrees/{branch}";
@@ -95,6 +106,9 @@ pub struct Config {
     pub hide_done: bool,
     /// Number of commits shown in the detail pane.
     pub recent_commits: usize,
+    /// Claude Code command (program + arguments) for prompts run from the
+    /// TUI; see [`crate::claude::run_argv`]. Blank → `claude`.
+    pub claude_command: String,
 }
 
 impl Default for Config {
@@ -108,6 +122,7 @@ impl Default for Config {
             refresh_interval_secs: 30,
             hide_done: false,
             recent_commits: 10,
+            claude_command: DEFAULT_CLAUDE_COMMAND.to_owned(),
         }
     }
 }
@@ -194,6 +209,19 @@ impl Config {
         let command = first_non_blank([Some(self.editor.as_str()), env_visual, env_editor])
             .unwrap_or(FALLBACK_EDITOR);
         build_editor_argv(command, path)
+    }
+
+    /// [`Config::claude_command`] split into argv with `shell_words`
+    /// (whitespace splitting on parse error); blank → `["claude"]`.
+    pub fn claude_argv(&self) -> Vec<String> {
+        let command = self.claude_command.trim();
+        let argv = shell_words::split(command)
+            .unwrap_or_else(|_| command.split_whitespace().map(str::to_owned).collect());
+        if argv.is_empty() {
+            vec![crate::claude::DEFAULT_PROGRAM.to_owned()]
+        } else {
+            argv
+        }
     }
 
     /// Resolve the shell program per the rules on [`Config::shell`].
@@ -487,6 +515,24 @@ mod tests {
         assert_eq!(cfg.shell_program_with(Some("/bin/zsh")), "/bin/zsh");
         cfg.shell = "fish".into();
         assert_eq!(cfg.shell_program_with(Some("/bin/zsh")), "fish");
+    }
+
+    #[test]
+    fn claude_argv_splits_and_defaults() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.claude_argv(),
+            ["claude", "--permission-mode", "acceptEdits"]
+        );
+        cfg.claude_command = "  ".into();
+        assert_eq!(cfg.claude_argv(), ["claude"]);
+        cfg.claude_command = "claude --append-system-prompt 'be brief'".into();
+        assert_eq!(
+            cfg.claude_argv(),
+            ["claude", "--append-system-prompt", "be brief"]
+        );
+        cfg.claude_command = "claude 'oops".into();
+        assert_eq!(cfg.claude_argv(), ["claude", "'oops"]);
     }
 
     #[test]

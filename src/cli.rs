@@ -12,6 +12,7 @@ use serde::Serialize;
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
 
+use crate::claude::{self, ClaudeRun};
 use crate::config::Config;
 use crate::git::{CommitInfo, NewWorktree, StatusSummary, validate_branch_name};
 use crate::meta::{WorkState, WorktreeMeta, parse_tags};
@@ -371,6 +372,8 @@ struct ListItem<'a> {
     /// `null` when the status could not be determined (see `status_error`).
     status: Option<StatusJson<'a>>,
     status_error: Option<&'a str>,
+    /// Latest headless Claude run (`null` if none).
+    claude: Option<&'a ClaudeRun>,
 }
 
 #[derive(Debug, Serialize)]
@@ -406,11 +409,13 @@ fn cmd_list(
             (!skip).then(|| ws.repo.status(&e.info.path).map_err(|err| err.to_string()))
         })
         .collect();
+    let runs: Vec<Option<ClaudeRun>> = entries.iter().map(|e| claude_run(&ws, e)).collect();
     if json {
         let items: Vec<ListItem<'_>> = entries
             .iter()
             .zip(&statuses)
-            .map(|(e, s)| list_item(e, s))
+            .zip(&runs)
+            .map(|((e, s), run)| list_item(e, s, run.as_ref()))
             .collect();
         serde_json::to_writer_pretty(&mut *out, &items)?;
         writeln!(out)?;
@@ -418,14 +423,26 @@ fn cmd_list(
         let rows: Vec<[String; 7]> = entries
             .iter()
             .zip(&statuses)
-            .map(|(e, s)| table_row(e, s))
+            .zip(&runs)
+            .map(|((e, s), run)| table_row(e, s, run.as_ref()))
             .collect();
         write_table(out, &rows)?;
     }
     Ok(())
 }
 
-fn list_item<'a>(e: &'a Entry, status: &'a StatusResult) -> ListItem<'a> {
+/// The worktree's latest Claude run; unreadable records count as none.
+fn claude_run(ws: &Workspace, e: &Entry) -> Option<ClaudeRun> {
+    claude::read(&claude::run_dir(&ws.repo.common_dir, &e.info.key))
+        .ok()
+        .flatten()
+}
+
+fn list_item<'a>(
+    e: &'a Entry,
+    status: &'a StatusResult,
+    run: Option<&'a ClaudeRun>,
+) -> ListItem<'a> {
     let (status, status_error) = match status {
         Some(Ok(s)) => (
             Some(StatusJson {
@@ -464,12 +481,13 @@ fn list_item<'a>(e: &'a Entry, status: &'a StatusResult) -> ListItem<'a> {
         updated_at: e.meta.updated_at,
         status,
         status_error,
+        claude: run,
     }
 }
 
 const PURPOSE_WIDTH: usize = 48;
 
-fn table_row(e: &Entry, status: &StatusResult) -> [String; 7] {
+fn table_row(e: &Entry, status: &StatusResult, run: Option<&ClaudeRun>) -> [String; 7] {
     let (changes, sync) = match status {
         Some(Ok(s)) => (change_summary(s), sync_summary(s)),
         Some(Err(_)) => ("?".to_owned(), "-".to_owned()),
@@ -482,6 +500,9 @@ fn table_row(e: &Entry, status: &StatusResult) -> [String; 7] {
     }
     if e.info.locked.is_some() {
         name.push_str(" [locked]");
+    }
+    if let Some(run) = run {
+        let _ = write!(name, " [claude {}]", run.state.label());
     }
     [
         e.meta.state.icon().to_owned(),
@@ -715,7 +736,14 @@ fn cmd_show(ctx: &Ctx, query: Option<&str>, out: &mut dyn Write) -> anyhow::Resu
     } else {
         Vec::new()
     };
-    let text = render_show(&entry, status.as_ref(), &commits, timefmt::now());
+    let run = claude_run(&ws, &entry);
+    let text = render_show(
+        &entry,
+        status.as_ref(),
+        &commits,
+        run.as_ref(),
+        timefmt::now(),
+    );
     out.write_all(text.as_bytes())?;
     Ok(())
 }
@@ -724,6 +752,7 @@ fn render_show(
     e: &Entry,
     status: Option<&crate::Result<StatusSummary>>,
     commits: &[CommitInfo],
+    run: Option<&ClaudeRun>,
     now: i64,
 ) -> String {
     let m = &e.meta;
@@ -809,6 +838,9 @@ fn render_show(
             let _ = writeln!(s, "    {}  {age:>3}  {}", c.sha, c.subject);
         }
     }
+    if let Some(run) = run {
+        render_show_claude(&mut s, run, now);
+    }
     if !m.notes.trim().is_empty() {
         let _ = writeln!(s, "  notes");
         for line in m.notes.lines() {
@@ -816,6 +848,38 @@ fn render_show(
         }
     }
     s
+}
+
+/// `  claude   done · 4m 12s · 7 turns · $0.43` plus prompt, activity or
+/// result, indented.
+fn render_show_claude(s: &mut String, run: &ClaudeRun, now: i64) {
+    let mut facts = vec![
+        run.state.label().to_owned(),
+        timefmt::duration(run.elapsed_secs(now)),
+    ];
+    facts.extend(run.turns.map(|t| format!("{t} turns")));
+    facts.extend(run.cost_display());
+    let _ = writeln!(s, "  {:<9}{}", "claude", facts.join(" · "));
+    let _ = writeln!(s, "    prompt: {}", run.prompt.trim());
+    if run.is_running() {
+        if let Some(activity) = &run.activity {
+            let _ = writeln!(s, "    now: {activity}");
+        }
+    } else if let Some(result) = &run.result {
+        for line in result.lines() {
+            if line.trim().is_empty() {
+                s.push('\n');
+            } else {
+                let _ = writeln!(s, "    {line}");
+            }
+        }
+    }
+    if run.permission_denials > 0 {
+        let _ = writeln!(s, "    ({} tool calls denied)", run.permission_denials);
+    }
+    if let Some(id) = run.session_id.as_deref().filter(|_| !run.is_running()) {
+        let _ = writeln!(s, "    resume: claude --resume {id}");
+    }
 }
 
 // ---------------------------------------------------------------- rm / prune
@@ -838,9 +902,21 @@ fn cmd_rm(
     let was_inside = crate::workspace::current_in(&entries, &ctx.cwd)
         .is_some_and(|cur| cur.info.key == entry.info.key);
 
+    let run_dir = claude::run_dir(&ws.repo.common_dir, &entry.info.key);
+    if claude::read(&run_dir)
+        .ok()
+        .flatten()
+        .is_some_and(|r| r.is_running())
+    {
+        claude::stop(&run_dir).context("cannot stop the Claude run in this worktree")?;
+        writeln!(out, "Stopped the Claude run in {name}")?;
+    }
     ws.repo.remove_worktree(&entry.info.path, force)?;
     if meta_file.remove(&entry.info.key).is_some() {
         ws.save_meta(&meta_file)?;
+    }
+    if let Err(e) = claude::discard(&run_dir) {
+        eprintln!("wt: note: could not delete the Claude run record: {e}");
     }
     writeln!(out, "Removed {name} ({})", entry.info.path.display())?;
     if was_inside {
@@ -867,7 +943,7 @@ fn cmd_rm(
 fn cmd_prune(ctx: &Ctx, out: &mut dyn Write) -> anyhow::Result<()> {
     let ws = ctx.workspace()?;
     let mut meta_file = ws.load_meta()?;
-    ws.repo.prune()?;
+    let runs = worker::prune_all(&ws.repo)?;
     let live: Vec<_> = ws
         .repo
         .list_worktrees()?
@@ -879,9 +955,14 @@ fn cmd_prune(ctx: &Ctx, out: &mut dyn Write) -> anyhow::Result<()> {
         ws.save_meta(&meta_file)?;
     }
     let noun = if dropped == 1 { "entry" } else { "entries" };
+    let runs = match runs {
+        0 => String::new(),
+        1 => " and 1 Claude run".to_owned(),
+        n => format!(" and {n} Claude runs"),
+    };
     writeln!(
         out,
-        "Pruned stale worktrees; dropped {dropped} orphaned metadata {noun}"
+        "Pruned stale worktrees; dropped {dropped} orphaned metadata {noun}{runs}"
     )?;
     Ok(())
 }

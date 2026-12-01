@@ -23,8 +23,9 @@ use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Input, Mode};
+use crate::claude::RunState;
 use crate::meta::WorkState;
-use crate::model::{GitSnapshot, Load};
+use crate::model::{GitSnapshot, Load, WorktreeKey};
 
 /// Minimum terminal width for the side-by-side (list | detail) layout.
 const WIDE_LAYOUT_MIN_WIDTH: u16 = 100;
@@ -168,13 +169,27 @@ fn header_title(app: &App) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Right part of the header: sort, hide-done indicator, loading spinner.
+/// Right part of the header: active Claude runs, sort, hide-done
+/// indicator, loading spinner.
 fn header_status(app: &App) -> Line<'static> {
-    let mut spans = vec![
+    let mut spans = Vec::new();
+    let active = app.claude_active();
+    if active > 0 {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            format!(
+                "{} {} {active}",
+                theme::spinner(app.tick),
+                theme::CLAUDE_GLYPH
+            ),
+            theme::claude(RunState::Running),
+        ));
+    }
+    spans.extend([
         Span::raw("  "),
         Span::styled("sort:", theme::dim()),
         Span::raw(app.sort.label()),
-    ];
+    ]);
     if app.hide_done {
         spans.push(Span::styled(
             format!("  {} hidden", WorkState::Done.icon()),
@@ -225,6 +240,7 @@ fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
             ("N", "notes"),
             ("p", "pin"),
             ("d", "remove"),
+            ("c", "claude"),
             ("↵", "cd"),
             ("/", "filter"),
             ("q", "quit"),
@@ -257,6 +273,10 @@ fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
             ("↵", "create"),
             ("esc", "cancel"),
         ],
+        Mode::ClaudePrompt(form) if form.session.is_some() => {
+            &[("↵", "run"), ("tab", "session"), ("esc", "cancel")]
+        }
+        Mode::ClaudePrompt(_) => &[("↵", "run"), ("esc", "cancel")],
         Mode::Confirm { .. } => &[
             ("y", "confirm"),
             ("n", "cancel"),
@@ -415,6 +435,24 @@ fn git_badges(snapshot: &Load<GitSnapshot>) -> Vec<Span<'static>> {
     spans
 }
 
+/// Claude status badge of a worktree: a spinner while starting or running,
+/// else [`theme::CLAUDE_GLYPH`] coloured by outcome; `None` without a run.
+fn claude_badge(app: &App, key: &WorktreeKey) -> Option<Span<'static>> {
+    if app.claude_starting(key) {
+        return Some(Span::styled(
+            theme::spinner(app.tick),
+            theme::claude(RunState::Running),
+        ));
+    }
+    let run = app.claude_of(key)?;
+    let glyph = if run.is_running() {
+        theme::spinner(app.tick)
+    } else {
+        theme::CLAUDE_GLYPH
+    };
+    Some(Span::styled(glyph, theme::claude(run.state)))
+}
+
 /// Total display width of `spans`.
 fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(Span::width).sum()
@@ -432,8 +470,10 @@ pub(crate) mod test_support {
 
     use super::{UiState, draw};
     use crate::app::{
-        App, AppInit, ConfirmKind, Input, MetaField, MetaForm, Mode, NewField, NewForm, SortKey,
+        App, AppInit, ClaudeField, ClaudeForm, ConfirmKind, Input, MetaField, MetaForm, Mode,
+        NewField, NewForm, SortKey,
     };
+    use crate::claude::{ClaudeRun, RunState};
     use crate::config::{Config, PathContext};
     use crate::git::{CommitInfo, FileChange, StatusSummary, WorktreeInfo};
     use crate::meta::{MetaFile, WorkState, WorktreeMeta};
@@ -625,6 +665,48 @@ pub(crate) mod test_support {
         app
     }
 
+    /// A Claude run in `state` with every optional field filled.
+    pub fn claude_run(state: RunState) -> ClaudeRun {
+        let finished = state != RunState::Running;
+        ClaudeRun {
+            prompt: "Make the login flow handle expired refresh tokens gracefully".into(),
+            started_at: NOW - 200,
+            pid: Some(4242),
+            resumed: None,
+            state,
+            exit_code: finished.then_some(i32::from(state == RunState::Failed)),
+            finished_at: finished.then_some(NOW - 8),
+            session_id: Some("sess-1".into()),
+            activity: Some("Bash cargo test --workspace".into()),
+            result: finished.then(|| {
+                (1..=12)
+                    .map(|i| format!("Result line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }),
+            turns: Some(12),
+            cost_micros: Some(431_000),
+            duration_ms: Some(192_000),
+            permission_denials: 2,
+        }
+    }
+
+    /// `app()` plus Claude runs: feat/login done, spike running, main failed.
+    pub fn app_with_claude() -> App {
+        let mut app = app();
+        app.claude.insert(
+            WorktreeKey::Linked("login".into()),
+            claude_run(RunState::Succeeded),
+        );
+        app.claude.insert(
+            WorktreeKey::Linked("spike".into()),
+            claude_run(RunState::Running),
+        );
+        app.claude
+            .insert(WorktreeKey::Main, claude_run(RunState::Failed));
+        app
+    }
+
     /// One app per mode (plus a few interesting variants).
     pub fn all_modes() -> Vec<Mode> {
         let meta_form = MetaForm {
@@ -683,6 +765,32 @@ pub(crate) mod test_support {
                 kind: ConfirmKind::Prune { orphans: 2 },
                 hint: None,
             },
+            Mode::ClaudePrompt(ClaudeForm::new(
+                WorktreeKey::Linked("login".into()),
+                "feat/login".into(),
+                PathBuf::from("/home/u/repo.worktrees/feat-login"),
+                None,
+            )),
+            Mode::ClaudePrompt(ClaudeForm {
+                prompt: Input::from("x".repeat(200)),
+                session: Some("sess-1".into()),
+                continue_session: true,
+                focus: ClaudeField::Session,
+                error: Some("type a prompt for Claude".into()),
+                ..ClaudeForm::new(
+                    WorktreeKey::Linked("login".into()),
+                    "feat/login".into(),
+                    PathBuf::from("/home/u/repo.worktrees/feat-login"),
+                    None,
+                )
+            }),
+            Mode::Confirm {
+                kind: ConfirmKind::StopClaude {
+                    key: WorktreeKey::Linked("spike".into()),
+                    name: "spike".into(),
+                },
+                hint: None,
+            },
         ]
     }
 
@@ -737,14 +845,60 @@ mod tests {
     fn never_panics_in_any_mode_or_size() {
         for mode in test_support::all_modes() {
             for loading in [false, true] {
-                let mut app = test_support::app();
-                app.mode = mode.clone();
-                app.loading = loading;
-                for &(w, h) in SIZES {
-                    let _ = test_support::render(&app, w, h);
+                for claude in [false, true] {
+                    let mut app = if claude {
+                        test_support::app_with_claude()
+                    } else {
+                        test_support::app()
+                    };
+                    app.mode = mode.clone();
+                    app.loading = loading;
+                    // Every row selected once, so the detail pane shows each run.
+                    for selected in 0..app.view.len() {
+                        app.selected = selected;
+                        for &(w, h) in SIZES {
+                            let _ = test_support::render(&app, w, h);
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn header_counts_active_claude_runs() {
+        let app = test_support::app_with_claude();
+        let s = screen(&app, 140, 30);
+        let header = s.lines().next().unwrap_or_default();
+        assert!(
+            header.contains(&format!("{} ✻ 1", theme::spinner(app.tick))),
+            "{header}"
+        );
+        let s = screen(&test_support::app(), 140, 30);
+        assert!(!s.lines().next().unwrap_or_default().contains('✻'));
+    }
+
+    #[test]
+    fn claude_badges_by_state() {
+        let app = test_support::app_with_claude();
+        let badge =
+            |key: &WorktreeKey| claude_badge(&app, key).map(|s| (s.content.to_string(), s.style));
+        assert_eq!(
+            badge(&WorktreeKey::Linked("login".into())),
+            Some(("✻".into(), theme::claude(RunState::Succeeded)))
+        );
+        assert_eq!(
+            badge(&WorktreeKey::Linked("spike".into())),
+            Some((
+                theme::spinner(app.tick).into(),
+                theme::claude(RunState::Running)
+            ))
+        );
+        assert_eq!(
+            badge(&WorktreeKey::Main).map(|b| b.1),
+            Some(theme::claude(RunState::Failed))
+        );
+        assert_eq!(badge(&WorktreeKey::Linked("docs".into())), None);
     }
 
     #[test]

@@ -31,6 +31,11 @@ key hints at the bottom.
 - **Jump**: press Enter and your shell `cd`s into the worktree (with the
   shell integration). Open an editor or a shell in a worktree, copy its path
   (OSC 52, works over SSH), open its link in the browser.
+- **Claude Code runs**: press `c` to give [Claude Code](https://claude.com/claude-code)
+  a prompt in the selected worktree. It runs headless in the background —
+  even after you quit `wt` — and its status (running, done, failed) shows
+  in the list, the header and the detail pane. `C` continues the session
+  interactively.
 - **Scriptable CLI** for everything (`wt list --json`, `wt new`, `wt set`, …).
 
 ## Install
@@ -90,6 +95,10 @@ Run `wt` anywhere inside a repository. Press `?` for this table in-app.
 | `s` | Pick state |
 | `>` / `.`, `<` / `,` | Next / previous state |
 | `p` | Pin / unpin |
+| **Claude** | |
+| `c` | Run a Claude prompt in this worktree |
+| `C` | Open Claude interactively (resumes the last run's session) |
+| `x` | Stop the running Claude run / dismiss a finished one |
 | **View** | |
 | `/` | Filter (Enter keeps it, Esc clears it) |
 | `Esc` | Clear filter |
@@ -106,7 +115,10 @@ change the state. In the new-worktree form, `Ctrl-n` / `Ctrl-p` pick from
 matching existing branches and `Tab` accepts a suggestion. In the state
 picker, `j` / `k` move, `Enter` applies and `1`–`6` pick a state directly.
 In the remove dialog, `f` toggles force, `b` also deletes the branch, and
-`y` / `Enter` confirm.
+`y` / `Enter` confirm. In the Claude prompt, `Enter` runs and `Esc`
+cancels; after an earlier run, `Tab` moves to the session choice, where
+`←` / `→` (or `Space`) switch between a new session and continuing the
+last one.
 
 ## CLI
 
@@ -125,7 +137,7 @@ purpose as well.
 | `wt go <query>` | `cd` into a worktree (prints the path without shell integration). |
 | `wt path <query>` | Print a worktree's path, e.g. `code "$(wt path login)"`. |
 | `wt set [<query>] [--purpose …] [--state …] [--tag <t>]… [--clear-tags] [--link …] [--clear-link] [--pin \| --unpin] [--notes <text>\|-]` | Update metadata; defaults to the worktree you are in. `--notes -` reads stdin. |
-| `wt show [<query>]` | Details: purpose, state, tags, link, status, recent commits, notes. |
+| `wt show [<query>]` | Details: purpose, state, tags, link, status, recent commits, the latest Claude run, notes. |
 | `wt rm <query> [--force] [--delete-branch]` (alias `remove`) | Remove a worktree and its metadata (never the main worktree). |
 | `wt prune` | `git worktree prune`, then drop metadata of worktrees that no longer exist. |
 | `wt init <zsh\|bash\|fish>` | Print the shell integration. |
@@ -155,8 +167,44 @@ wt config --default > "$(wt config --path)"
 | `refresh_interval_secs` | `30` | Automatic status refresh interval; `0` disables (focus changes and `r` still refresh). |
 | `hide_done` | `false` | Hide `done` worktrees at startup. |
 | `recent_commits` | `10` | Commits shown in the detail pane. |
+| `claude_command` | `"claude --permission-mode acceptEdits"` | Claude Code command for `c` / `C`, may include arguments. `wt` appends `-p --output-format stream-json --verbose` for headless runs. |
 
 Unknown keys are rejected so typos surface immediately.
+
+## Claude Code runs
+
+`c` asks for a prompt and starts `claude -p` in the selected worktree. The
+prompt goes in on stdin and the output is `--output-format stream-json`.
+The run is **detached**: it has its own process group and writes to files,
+so you can keep using `wt`, `cd` into another worktree with Enter, or quit.
+`wt` shows the run again the next time it starts. One run per worktree at
+a time; a new prompt replaces the record of the previous, finished run.
+
+- **List**: a spinner while Claude works, then `✻` in green (done), red
+  (failed or interrupted) or yellow (stopped). The header counts active runs.
+- **Detail pane**: state, elapsed time, turns and cost, the prompt, and
+  either Claude's latest action (`Edit src/main.rs`, `Bash cargo test`) or
+  its final answer. A toast appears when a run finishes.
+- **Continue**: `C` opens Claude interactively on the run's session
+  (`claude --resume <id>`), with `wt` suspended. For a quick follow-up
+  without leaving `wt`, press `c` and pick *continue the last run's
+  session*.
+- **Stop / dismiss**: `x` sends SIGTERM to a running Claude and everything
+  it started (after confirmation). On a finished run, `x` deletes the
+  record. Removing a worktree stops its run.
+- **Permissions**: a headless run cannot ask you anything, so tool calls
+  that need permission are refused. The default `claude_command` allows
+  file edits (`--permission-mode acceptEdits`); everything else follows
+  your Claude Code settings. Choose another mode in the config, e.g.
+  `claude_command = "claude --permission-mode auto"`. Refused calls show up
+  in the detail pane.
+- `wt show` prints the latest run, and `wt list --json` includes it as
+  `claude`.
+
+Runs live next to the metadata in `$GIT_COMMON_DIR/wt/runs/` (`main/`, or
+`linked/<admin name>/` for a linked worktree): `run.json`, `prompt.txt`,
+`stream.jsonl` (Claude's full output), `stderr.log` and the recorded exit
+status. `wt prune` drops runs of worktrees that no longer exist.
 
 ## Where metadata lives
 
@@ -183,6 +231,7 @@ rename). `wt prune` drops entries for worktrees that no longer exist.
  ui/*                       pure rendering of `App` into a ratatui Frame
  app/*                      pure state machine: keys/messages -> state + effects
  workspace.rs               blocking façade combining repo + config + metadata
+ claude.rs                  detached headless Claude Code runs per worktree
  git/*, meta/*, config.rs   git plumbing, metadata store, configuration
  model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs   leaf utilities
 ```

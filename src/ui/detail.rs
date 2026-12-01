@@ -8,6 +8,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{display_path, theme, truncate, truncate_start};
 use crate::app::App;
+use crate::claude::{ClaudeRun, RunState};
 use crate::git::{FileChange, StatusSummary};
 use crate::meta::WorktreeMeta;
 use crate::model::{GitSnapshot, Load, Worktree};
@@ -19,6 +20,8 @@ const LABEL_WIDTH: usize = 10;
 const MAX_CHANGES: usize = 10;
 /// Short sha length used for detached HEADs.
 const SHORT_SHA: usize = 7;
+/// At most this many lines of a Claude result are shown.
+const MAX_RESULT_LINES: usize = 8;
 
 /// Render the detail pane into `area`.
 pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -66,6 +69,7 @@ fn lines(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Lin
     let mut out = Vec::new();
     out.extend(markers(wt, meta));
     out.extend(facts(app, wt, meta, width));
+    out.extend(claude_section(app, wt, width));
     out.extend(about(meta));
     out.extend(snapshot_sections(app, wt, width));
     out
@@ -210,6 +214,127 @@ fn status_spans(snapshot: &Load<GitSnapshot>) -> Vec<Span<'static>> {
             spans
         }
     }
+}
+
+/// The worktree's Claude run: status line, prompt, then the current
+/// activity (running) or the result (finished). Empty without a run.
+fn claude_section(app: &App, wt: &Worktree, width: usize) -> Vec<Line<'static>> {
+    let key = &wt.info.key;
+    let starting = app.claude_starting(key);
+    let Some(run) = app.claude_of(key).filter(|_| !starting) else {
+        if !starting {
+            return Vec::new();
+        }
+        return vec![
+            Line::default(),
+            Line::from(vec![
+                Span::styled("Claude  ", theme::heading()),
+                Span::styled(
+                    format!("{} starting…", theme::spinner(app.tick)),
+                    theme::claude(RunState::Running),
+                ),
+            ]),
+        ];
+    };
+    let value_width = width.saturating_sub(LABEL_WIDTH);
+    let mut out = vec![Line::default(), claude_status_line(app, run)];
+    let prompt = run
+        .prompt
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_default();
+    out.push(field(
+        "prompt",
+        vec![Span::raw(truncate(prompt.trim(), value_width).into_owned())],
+    ));
+
+    if run.is_running() {
+        let activity = match &run.activity {
+            Some(a) => Span::raw(truncate(a, value_width).into_owned()),
+            None => Span::styled("thinking…", theme::dim()),
+        };
+        out.push(field("now", vec![activity]));
+        out.push(hint("x stops the run"));
+        return out;
+    }
+
+    let style = match run.state {
+        RunState::Failed | RunState::Interrupted => theme::error(),
+        _ => ratatui::style::Style::new(),
+    };
+    let result = run.result.as_deref().unwrap_or(match run.state {
+        RunState::Interrupted => "the process ended without reporting a result",
+        RunState::Stopped => "stopped before finishing",
+        _ => "",
+    });
+    let lines: Vec<&str> = result.trim().lines().collect();
+    for line in lines.iter().take(MAX_RESULT_LINES) {
+        out.push(Line::styled(format!("  {line}"), style));
+    }
+    let more = lines.len().saturating_sub(MAX_RESULT_LINES);
+    if more > 0 {
+        out.push(Line::styled(format!("  … {more} more lines"), theme::dim()));
+    }
+    if run.permission_denials > 0 {
+        let n = run.permission_denials;
+        let noun = if n == 1 {
+            "tool call was"
+        } else {
+            "tool calls were"
+        };
+        out.push(Line::styled(
+            format!("⚠ {n} {noun} denied — see claude_command in the config"),
+            theme::warning(),
+        ));
+    }
+    let resume = if run.session_id.is_some() {
+        "C continues the session · "
+    } else {
+        ""
+    };
+    out.push(Line::styled(
+        format!("{resume}c new prompt · x dismiss"),
+        theme::dim(),
+    ));
+    out
+}
+
+/// `Claude  ✻ done · 4m 12s · 12 turns · $0.43`.
+fn claude_status_line(app: &App, run: &ClaudeRun) -> Line<'static> {
+    let style = theme::claude(run.state);
+    let glyph = if run.is_running() {
+        theme::spinner(app.tick)
+    } else {
+        theme::CLAUDE_GLYPH
+    };
+    let mut spans = vec![
+        Span::styled("Claude  ", theme::heading()),
+        Span::styled(format!("{glyph} {}", run.state.label()), style),
+    ];
+    let mut facts = vec![timefmt::duration(run.elapsed_secs(app.now))];
+    if let Some(turns) = run.turns {
+        facts.push(if turns == 1 {
+            "1 turn".to_owned()
+        } else {
+            format!("{turns} turns")
+        });
+    }
+    facts.extend(run.cost_display());
+    if run.state.is_finished()
+        && let Some(finished) = run.finished_at
+    {
+        let age = timefmt::relative(app.now, finished);
+        facts.push(if age == "now" {
+            "just now".to_owned()
+        } else {
+            format!("{age} ago")
+        });
+    }
+    for fact in facts {
+        spans.push(Span::styled(" · ", theme::dim()));
+        spans.push(Span::styled(fact, theme::dim()));
+    }
+    Line::from(spans)
 }
 
 /// Purpose, tags, link and notes.
@@ -479,6 +604,89 @@ mod tests {
             joined.contains("main") && joined.contains("‖ paused"),
             "{joined}"
         );
+    }
+
+    #[test]
+    fn claude_section_for_finished_and_running_runs() {
+        let app = test_support::app_with_claude();
+        // feat/login: done.
+        let done = text(&lines(
+            &app,
+            &app.worktrees[1],
+            &app.meta_of(&app.worktrees[1].info.key),
+            80,
+        ));
+        for needle in [
+            "Claude  ✻ done · 3m 12s · 12 turns · $0.43 · just now",
+            "prompt    Make the login flow",
+            "  Result line 1",
+            "  Result line 8",
+            "  … 4 more lines",
+            "⚠ 2 tool calls were denied",
+            "C continues the session · c new prompt · x dismiss",
+        ] {
+            assert!(done.contains(needle), "missing {needle:?} in\n{done}");
+        }
+        assert!(!done.contains("Result line 9"), "{done}");
+
+        // spike: running, shows the current activity.
+        let running = text(&lines(
+            &app,
+            &app.worktrees[2],
+            &app.meta_of(&app.worktrees[2].info.key),
+            80,
+        ));
+        assert!(running.contains("running · 3m 20s"), "{running}");
+        assert!(
+            running.contains("now       Bash cargo test --workspace"),
+            "{running}"
+        );
+        assert!(running.contains("x stops the run"), "{running}");
+
+        // docs: no run, no section.
+        let none = text(&lines(
+            &app,
+            &app.worktrees[4],
+            &app.meta_of(&app.worktrees[4].info.key),
+            80,
+        ));
+        assert!(!none.contains("Claude"), "{none}");
+    }
+
+    #[test]
+    fn claude_section_interrupted_and_starting() {
+        let mut app = test_support::app_with_claude();
+        let mut run = test_support::claude_run(RunState::Interrupted);
+        run.result = None;
+        run.permission_denials = 0;
+        app.claude.insert(app.worktrees[1].info.key.clone(), run);
+        let out = text(&lines(
+            &app,
+            &app.worktrees[1],
+            &WorktreeMeta::default(),
+            80,
+        ));
+        assert!(out.contains("interrupted"), "{out}");
+        assert!(out.contains("ended without reporting a result"), "{out}");
+
+        // Starting (set through the real key flow) hides the old run.
+        app.selected = 0; // feat/login
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('c'),
+        ));
+        app.handle_paste("go");
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
+        assert!(app.claude_starting(&app.worktrees[1].info.key));
+        let out = text(&lines(
+            &app,
+            &app.worktrees[1],
+            &WorktreeMeta::default(),
+            80,
+        ));
+        assert!(out.contains("starting…"), "{out}");
+        assert!(!out.contains("interrupted"), "{out}");
     }
 
     #[test]

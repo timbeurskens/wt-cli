@@ -14,6 +14,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use wt::app::{App, AppInit, ConfirmKind, Effect, Mode, Msg};
+use wt::claude::RunState;
 use wt::config::Config;
 use wt::meta::WorkState;
 use wt::model::{Load, WorktreeKey};
@@ -65,6 +66,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_config(Config::default())
+    }
+
+    fn with_config(config: Config) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(tmp.path()).unwrap().join("proj");
         std::fs::create_dir(&root).unwrap();
@@ -76,7 +81,7 @@ impl Harness {
         git(&root, &["add", "."]);
         git(&root, &["commit", "-q", "-m", "second commit"]);
 
-        let workspace = Workspace::open(&root, Config::default()).expect("open workspace");
+        let workspace = Workspace::open(&root, config).expect("open workspace");
         let app = App::new(AppInit {
             repo_name: workspace.repo.name.clone(),
             path_ctx: workspace.path_context(),
@@ -135,6 +140,38 @@ impl Harness {
                 Effect::SaveMeta(meta) => {
                     self.workspace.save_meta(&meta).expect("save meta");
                     Vec::new()
+                }
+                Effect::LoadClaude(targets) => targets
+                    .into_iter()
+                    .map(|(key, epoch)| worker::load_claude(repo, key, epoch))
+                    .collect(),
+                // Synchronous like everything here: wait for the (fake)
+                // claude to exit, then report it like the runtime's waiter.
+                Effect::StartClaude {
+                    key,
+                    path,
+                    prompt,
+                    resume,
+                } => {
+                    let command = self.workspace.config.claude_argv();
+                    let (msg, child) = worker::start_claude(
+                        repo,
+                        key.clone(),
+                        &path,
+                        &prompt,
+                        resume.as_deref(),
+                        &command,
+                    );
+                    let mut msgs = vec![msg];
+                    if let Some(mut child) = child {
+                        child.wait().expect("wait for claude");
+                        msgs.push(Msg::ClaudeExited { key });
+                    }
+                    msgs
+                }
+                Effect::StopClaude { key, epoch } => vec![worker::stop_claude(repo, key, epoch)],
+                Effect::DismissClaude { key, epoch } => {
+                    vec![worker::dismiss_claude(repo, key, epoch)]
                 }
                 other => {
                     self.local.push(other);
@@ -426,6 +463,110 @@ fn tui_end_to_end_headless() {
     h.key(KeyCode::Enter);
     assert!(h.app.should_quit);
     assert_eq!(h.app.exit_path.as_deref(), Some(h.root.as_path()));
+}
+
+/// Install a fake `claude` that answers with stream-json: it echoes its
+/// prompt (stdin) and whether it was asked to resume a session.
+fn fake_claude(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("fake-claude");
+    let script = r#"#!/bin/sh
+prompt=$(cat)
+resume=new
+[ "$1" = --resume ] && resume="resumed $2"
+printf '{"type":"system","subtype":"init","session_id":"sess-42"}\n'
+printf '{"type":"assistant","session_id":"sess-42","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"%s/src/lib.rs"}}]}}\n' "$(pwd)"
+printf '{"type":"result","subtype":"success","is_error":false,"result":"Did: %s (%s)","num_turns":2,"total_cost_usd":0.05,"session_id":"sess-42"}\n' "$prompt" "$resume"
+"#;
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn claude_prompt_runs_and_shows_status() {
+    let bin = tempfile::tempdir().unwrap();
+    let fake = fake_claude(bin.path());
+    let mut h = Harness::with_config(Config {
+        claude_command: fake.display().to_string(),
+        ..Config::default()
+    });
+    let main = WorktreeKey::Main;
+    assert!(h.app.claude_of(&main).is_none());
+
+    // c → prompt form → Enter starts the run; the fake finishes at once.
+    h.key(KeyCode::Char('c'));
+    assert!(matches!(h.app.mode, Mode::ClaudePrompt(_)));
+    h.chars("add a test");
+    let [wide, narrow] = h.render();
+    assert_contains(&wide, "Claude · main");
+    assert_contains(&wide, "add a test");
+    assert_contains(&narrow, "Prompt");
+    h.key(KeyCode::Enter);
+    assert!(matches!(h.app.mode, Mode::Normal), "{:?}", h.app.mode);
+
+    // The waiter's exit message triggered a read; a tick poll would too.
+    let run = h.app.claude_of(&main).cloned().expect("run recorded");
+    assert_eq!(run.state, RunState::Succeeded, "{run:?}");
+    assert_eq!(run.result.as_deref(), Some("Did: add a test (new)"));
+    assert_eq!(run.session_id.as_deref(), Some("sess-42"));
+    assert_eq!(run.activity.as_deref(), Some("Edit src/lib.rs"));
+    let [wide, narrow] = h.render();
+    assert_contains(&wide, "✻");
+    assert_contains(&wide, "Claude  ✻ done");
+    assert_contains(&wide, "Did: add a test (new)");
+    assert_contains(&wide, "2 turns · $0.05");
+    assert_contains(&narrow, "✻");
+    let run_dir = wt::claude::run_dir(&h.workspace.repo.common_dir, &main);
+    assert!(run_dir.join("stream.jsonl").exists());
+
+    // Follow-up continuing the session.
+    h.key(KeyCode::Char('c'));
+    h.chars("now docs");
+    h.key(KeyCode::Tab);
+    h.key(KeyCode::Right);
+    let [wide, _] = h.render();
+    assert_contains(&wide, "continue the last run's session");
+    h.key(KeyCode::Enter);
+    let run = h.app.claude_of(&main).cloned().expect("second run");
+    assert_eq!(
+        run.result.as_deref(),
+        Some("Did: now docs (resumed sess-42)")
+    );
+
+    // C hands an interactive session to the runtime.
+    h.key(KeyCode::Char('C'));
+    assert!(matches!(
+        h.local.as_slice(),
+        [Effect::OpenClaude { session: Some(id), .. }] if id == "sess-42"
+    ));
+
+    // x dismisses the finished run and deletes its record.
+    h.key(KeyCode::Char('x'));
+    assert!(h.app.claude_of(&main).is_none());
+    assert!(!run_dir.exists());
+    let [wide, _] = h.render();
+    assert!(!wide.contains("Claude  "), "{wide}");
+
+    // A fresh TUI session picks up a run left behind by an earlier one.
+    h.key(KeyCode::Char('c'));
+    h.chars("leave it");
+    h.key(KeyCode::Enter);
+    h.app = App::new(AppInit {
+        repo_name: h.workspace.repo.name.clone(),
+        path_ctx: h.workspace.path_context(),
+        config: h.workspace.config.clone(),
+        default_base: h.workspace.default_base(),
+        meta: h.workspace.load_meta().unwrap(),
+        now: NOW,
+    });
+    assert!(h.app.claude_of(&main).is_none());
+    let startup = h.app.startup_effects();
+    h.run(startup);
+    let run = h.app.claude_of(&main).expect("run picked up on startup");
+    assert_eq!(run.result.as_deref(), Some("Did: leave it (new)"));
+    let [wide, _] = h.render();
+    assert_contains(&wide, "Did: leave it (new)");
 }
 
 #[test]

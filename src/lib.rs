@@ -10,10 +10,12 @@
 //!  app/*                      pure state machine: keys/messages -> state + effects
 //!  workspace.rs               blocking façade combining repo + config + metadata
 //!  git/*, meta/*, config.rs   git plumbing, metadata store, configuration
+//!  claude.rs                  detached headless Claude Code runs per worktree
 //!  model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs   leaf utilities
 //! ```
 
 pub mod app;
+pub mod claude;
 pub mod cli;
 pub mod config;
 pub mod error;

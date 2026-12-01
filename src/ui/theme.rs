@@ -7,10 +7,14 @@
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::app::ToastLevel;
+use crate::claude::RunState;
 use crate::meta::WorkState;
 
 /// Primary accent (titles, focused borders, key hints).
 pub const ACCENT: Color = Color::Cyan;
+
+/// Glyph marking a Claude run (finished runs; running ones spin).
+pub const CLAUDE_GLYPH: &str = "✻";
 
 /// Braille spinner frames, advanced once per tick.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -170,6 +174,16 @@ pub fn focus_label() -> Style {
 /// Focused form input value.
 pub fn focus_input() -> Style {
     Style::new().add_modifier(Modifier::UNDERLINED)
+}
+
+/// Claude run status by state.
+pub fn claude(state: RunState) -> Style {
+    match state {
+        RunState::Running => Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        RunState::Succeeded => Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+        RunState::Failed | RunState::Interrupted => error(),
+        RunState::Stopped => warning(),
+    }
 }
 
 /// Toast text by severity.

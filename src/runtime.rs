@@ -15,6 +15,7 @@ use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 
 use crate::app::{App, AppInit, Effect, Msg};
+use crate::claude;
 use crate::config::Config;
 use crate::timefmt;
 use crate::tui::Tui;
@@ -53,7 +54,7 @@ pub fn run(options: RunOptions) -> anyhow::Result<Option<PathBuf>> {
     });
 
     let (tx, rx) = mpsc::channel();
-    let worker = Worker::new(workspace.repo.clone(), workspace.config.recent_commits, tx);
+    let worker = Worker::new(workspace.repo.clone(), &workspace.config, tx);
     let tui = Tui::new().context("failed to initialise the terminal")?;
     let mut runtime = Runtime {
         app,
@@ -177,6 +178,11 @@ impl Runtime {
                 .err()
                 .map(|e| op_result("editor", Err(e), false)),
             Effect::OpenShell(path) => Some(op_result("shell", self.open_shell(&path)?, true)),
+            Effect::OpenClaude { path, session } => Some(op_result(
+                "claude",
+                self.open_claude(&path, session.as_deref())?,
+                true,
+            )),
             Effect::EditNotes { key, initial } => Some(Msg::NotesEdited {
                 key,
                 result: self.edit_notes(&initial)?,
@@ -196,7 +202,11 @@ impl Runtime {
             | Effect::Create { .. }
             | Effect::Remove { .. }
             | Effect::Prune
-            | Effect::SetLock { .. } => None,
+            | Effect::SetLock { .. }
+            | Effect::LoadClaude(_)
+            | Effect::StartClaude { .. }
+            | Effect::StopClaude { .. }
+            | Effect::DismissClaude { .. } => None,
         };
         Ok(msg)
     }
@@ -222,6 +232,21 @@ impl Runtime {
                 .status()
                 .map(drop)
                 .map_err(|e| format!("cannot start {shell}: {e}"))
+        })
+    }
+
+    /// Interactive Claude Code in `dir` (resuming `session`), TUI suspended.
+    /// Like the shell, only a failure to start it counts as an error.
+    fn open_claude(&mut self, dir: &Path, session: Option<&str>) -> io::Result<Result<(), String>> {
+        let argv = claude::interactive_argv(&self.app.config.claude_argv(), session);
+        self.tui.run_suspended(|| {
+            let (program, rest) = argv.split_first().ok_or("no claude command configured")?;
+            Command::new(program)
+                .args(rest)
+                .current_dir(dir)
+                .status()
+                .map(drop)
+                .map_err(|e| format!("cannot start {program}: {e}"))
         })
     }
 
