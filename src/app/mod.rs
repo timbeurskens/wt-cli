@@ -21,7 +21,7 @@ pub use action::{Effect, Msg};
 pub use form::{ClaudeField, ClaudeForm, Input, MetaField, MetaForm, NewField, NewForm};
 pub use keymap::{Action, BINDINGS, Binding};
 
-use crate::claude::{ClaudeRun, RunState};
+use crate::claude::{self, ClaudeRun, RunState};
 use crate::config::{Config, PathContext, render_worktree_path};
 use crate::fuzzy;
 use crate::git::{NewWorktree, WorktreeInfo, validate_branch_name};
@@ -39,6 +39,15 @@ pub const TOAST_TICKS: u64 = 16;
 pub const PAGE: usize = 10;
 /// Running Claude runs are re-read every this many ticks (~1 s).
 pub const CLAUDE_POLL_TICKS: u64 = 4;
+
+/// Claude state of one worktree as shown in the UI, see [`App::claude_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeStatus<'a> {
+    /// A run is being started (its record is not read yet).
+    Starting,
+    /// The latest run.
+    Run(&'a ClaudeRun),
+}
 
 /// List ordering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -326,7 +335,7 @@ impl App {
     /// - `Tick`: update `now`/`tick`, expire toasts, and emit `ListWorktrees`
     ///   when `refresh_interval_secs > 0`, not `loading`, not `busy`, and the
     ///   interval elapsed since `last_refresh`.
-    /// - Errors → error toast (and clear `busy`).
+    /// - Errors → error toast (a finished mutation also clears `busy`).
     ///
     /// Additionally `Removed` (either outcome) also emits `LoadBranches`
     /// (the branch may have been deleted), and `FocusGained` re-lists unless
@@ -416,6 +425,16 @@ impl App {
     /// Whether a Claude run is being started in `key`.
     pub fn claude_starting(&self, key: &WorktreeKey) -> bool {
         self.claude_starting.contains(key)
+    }
+
+    /// What to show for Claude in `key`: a start in progress hides the
+    /// previous run; `None` without either.
+    pub fn claude_status(&self, key: &WorktreeKey) -> Option<ClaudeStatus<'_>> {
+        if self.claude_starting(key) {
+            Some(ClaudeStatus::Starting)
+        } else {
+            self.claude_of(key).map(ClaudeStatus::Run)
+        }
     }
 
     /// Number of worktrees where Claude is starting or running.
@@ -592,8 +611,10 @@ impl App {
         self.toast(ToastLevel::Success, text);
     }
 
+    /// Error toast. Leaves `busy` alone: the handlers that finish a mutation
+    /// (`apply_created`, `apply_removed`, `apply_op_result`) clear it, and
+    /// unrelated errors (e.g. a Claude read) must not.
     fn error(&mut self, text: impl Into<String>) {
-        self.busy = None;
         self.toast(ToastLevel::Error, text);
     }
 
@@ -865,12 +886,6 @@ impl App {
             .map_or_else(|| key.to_string(), Worktree::display_name)
     }
 
-    /// Error toast that, unlike [`App::error`], leaves `busy` alone: Claude
-    /// events arrive independently of any mutation in flight.
-    fn claude_error(&mut self, text: impl Into<String>) {
-        self.toast(ToastLevel::Error, text);
-    }
-
     fn claude_epoch(&self, key: &WorktreeKey) -> u64 {
         self.claude_epochs.get(key).copied().unwrap_or(0)
     }
@@ -895,53 +910,56 @@ impl App {
         (!jobs.is_empty()).then_some(Effect::LoadClaude(jobs))
     }
 
-    /// Selected worktree's key, name and path if Claude can work in it
-    /// (error toast otherwise).
-    fn claude_target(&mut self) -> Option<(WorktreeKey, String, PathBuf)> {
+    /// Info toast if Claude is being started in `key`; returns whether it is.
+    fn refuse_while_starting(&mut self, key: &WorktreeKey, name: &str) -> bool {
+        let starting = self.claude_starting(key);
+        if starting {
+            self.info(format!("Claude is starting in {name}…"));
+        }
+        starting
+    }
+
+    /// Selected worktree's key, name, path and last Claude session if a new
+    /// Claude session can start there: it has a checkout and no run is
+    /// starting or running. Otherwise a toast (`running` words the one for
+    /// a running run) and `None`.
+    fn idle_claude_target(
+        &mut self,
+        running: fn(&str) -> String,
+    ) -> Option<(WorktreeKey, String, PathBuf, Option<String>)> {
         let wt = self.selected()?;
-        let target = (wt.info.key.clone(), wt.display_name(), wt.info.path.clone());
-        if wt.info.is_bare || wt.info.prunable.is_some() {
-            self.error(format!(
-                "{}: there is no checkout to run Claude in",
-                target.1
-            ));
+        let (key, name, path) = (wt.info.key.clone(), wt.display_name(), wt.info.path.clone());
+        if !wt.info.has_checkout() {
+            self.error(format!("{name}: there is no checkout to run Claude in"));
             return None;
         }
-        if self.claude_starting(&target.0) {
-            self.info(format!("Claude is starting in {}…", target.1));
+        if self.refuse_while_starting(&key, &name) {
             return None;
         }
-        Some(target)
+        let run = self.claude_of(&key);
+        if run.is_some_and(ClaudeRun::is_running) {
+            self.error(running(&name));
+            return None;
+        }
+        let session = run.and_then(|r| r.session_id.clone());
+        Some((key, name, path, session))
     }
 
     fn open_claude_form(&mut self) {
-        let Some((key, name, path)) = self.claude_target() else {
-            return;
-        };
-        let previous = self.claude_of(&key);
-        if previous.is_some_and(ClaudeRun::is_running) {
-            self.error(format!(
-                "Claude is already running in {name} — press x to stop it"
-            ));
-            return;
+        if let Some((key, name, path, session)) = self.idle_claude_target(|name| {
+            format!("Claude is already running in {name} — press x to stop it")
+        }) {
+            self.mode = Mode::ClaudePrompt(ClaudeForm::new(key, name, path, session));
         }
-        let session = previous.and_then(|r| r.session_id.clone());
-        self.mode = Mode::ClaudePrompt(ClaudeForm::new(key, name, path, session));
     }
 
     fn open_claude(&mut self) -> Vec<Effect> {
-        let Some((key, name, path)) = self.claude_target() else {
-            return Vec::new();
-        };
-        let run = self.claude_of(&key);
-        if run.is_some_and(ClaudeRun::is_running) {
-            self.error(format!(
-                "Claude is still running in {name} — wait for it or press x to stop it"
-            ));
-            return Vec::new();
-        }
-        let session = run.and_then(|r| r.session_id.clone());
-        vec![Effect::OpenClaude { path, session }]
+        self.idle_claude_target(|name| {
+            format!("Claude is still running in {name} — wait for it or press x to stop it")
+        })
+        .map(|(_, _, path, session)| Effect::OpenClaude { path, session })
+        .into_iter()
+        .collect()
     }
 
     fn stop_claude(&mut self) -> Vec<Effect> {
@@ -949,8 +967,7 @@ impl App {
             return Vec::new();
         };
         let (key, name) = (wt.info.key.clone(), wt.display_name());
-        if self.claude_starting(&key) {
-            self.info(format!("Claude is starting in {name}…"));
+        if self.refuse_while_starting(&key, &name) {
             return Vec::new();
         }
         match self.claude_of(&key) {
@@ -1034,16 +1051,16 @@ impl App {
                 let was_running = self.claude.get(&key).is_some_and(ClaudeRun::is_running);
                 if was_running && run.state.is_finished() {
                     self.notify_claude_end(&key, &run);
-                    effects.extend(
-                        self.worktrees
-                            .iter()
-                            .find(|w| {
-                                w.info.key == key && !w.info.is_bare && w.info.prunable.is_none()
-                            })
-                            .map(|w| {
-                                Effect::LoadSnapshots(vec![(key.clone(), w.info.path.clone())])
-                            }),
-                    );
+                    if let Some(wt) = self
+                        .worktrees
+                        .iter()
+                        .find(|w| w.info.key == key && w.info.has_checkout())
+                    {
+                        effects.push(Effect::LoadSnapshots(vec![(
+                            key.clone(),
+                            wt.info.path.clone(),
+                        )]));
+                    }
                 }
                 self.claude.insert(key, run);
             }
@@ -1052,7 +1069,7 @@ impl App {
             }
             Err(e) => {
                 let name = self.name_of(&key);
-                self.claude_error(format!("Reading the Claude run in {name} failed: {e}"));
+                self.error(format!("Reading the Claude run in {name} failed: {e}"));
             }
         }
         effects
@@ -1067,13 +1084,14 @@ impl App {
                 let reason = run
                     .result
                     .as_deref()
-                    .and_then(|r| r.lines().find(|l| !l.trim().is_empty()))
-                    .unwrap_or("see the details pane");
-                self.claude_error(format!("Claude failed in {name}: {reason}"));
+                    .map(claude::first_line)
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| "see the details pane".to_owned());
+                self.error(format!("Claude failed in {name}: {reason}"));
             }
             RunState::Stopped => self.info(format!("Claude stopped in {name}")),
             RunState::Interrupted => {
-                self.claude_error(format!("The Claude run in {name} was interrupted"));
+                self.error(format!("The Claude run in {name} was interrupted"));
             }
             RunState::Running => {}
         }
@@ -1093,7 +1111,7 @@ impl App {
                 Vec::new()
             }
             Err(e) => {
-                self.claude_error(format!("Starting Claude in {name} failed: {e}"));
+                self.error(format!("Starting Claude in {name} failed: {e}"));
                 // The previous run may have been cleared: resync.
                 self.load_claude([key]).into_iter().collect()
             }
@@ -1394,7 +1412,7 @@ impl App {
         let jobs: Vec<(WorktreeKey, PathBuf)> = self
             .worktrees
             .iter()
-            .filter(|w| !w.info.is_bare && w.info.prunable.is_none())
+            .filter(|w| w.info.has_checkout())
             .map(|w| (w.info.key.clone(), w.info.path.clone()))
             .collect();
         let mut effects = Vec::new();

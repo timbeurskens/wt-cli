@@ -224,23 +224,21 @@ impl Runtime {
 
     fn open_shell(&mut self, dir: &Path) -> io::Result<Result<(), String>> {
         let shell = self.app.config.shell_program();
-        // A shell's exit status reflects the last command the user ran, so
-        // only a failure to start it counts as an error.
-        self.tui.run_suspended(|| {
-            Command::new(&shell)
-                .current_dir(dir)
-                .status()
-                .map(drop)
-                .map_err(|e| format!("cannot start {shell}: {e}"))
-        })
+        self.run_interactive(&[shell], dir)
     }
 
     /// Interactive Claude Code in `dir` (resuming `session`), TUI suspended.
-    /// Like the shell, only a failure to start it counts as an error.
     fn open_claude(&mut self, dir: &Path, session: Option<&str>) -> io::Result<Result<(), String>> {
         let argv = claude::interactive_argv(&self.app.config.claude_argv(), session);
+        self.run_interactive(&argv, dir)
+    }
+
+    /// Run an interactive program (shell, Claude) in `dir` with the TUI
+    /// suspended. Its exit status reflects whatever the user did last, so
+    /// only a failure to start it counts as an error.
+    fn run_interactive(&mut self, argv: &[String], dir: &Path) -> io::Result<Result<(), String>> {
         self.tui.run_suspended(|| {
-            let (program, rest) = argv.split_first().ok_or("no claude command configured")?;
+            let (program, rest) = argv.split_first().ok_or("nothing to run")?;
             Command::new(program)
                 .args(rest)
                 .current_dir(dir)

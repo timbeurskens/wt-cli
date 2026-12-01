@@ -8,13 +8,14 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use wt::app::{App, AppInit, ConfirmKind, Effect, Mode, Msg};
-use wt::claude::RunState;
+use wt::claude::{RunState, StartRequest};
 use wt::config::Config;
 use wt::meta::WorkState;
 use wt::model::{Load, WorktreeKey};
@@ -154,19 +155,18 @@ impl Harness {
                     resume,
                 } => {
                     let command = self.workspace.config.claude_argv();
-                    let (msg, child) = worker::start_claude(
-                        repo,
-                        key.clone(),
-                        &path,
-                        &prompt,
-                        resume.as_deref(),
-                        &command,
-                    );
-                    let mut msgs = vec![msg];
-                    if let Some(mut child) = child {
-                        child.wait().expect("wait for claude");
-                        msgs.push(Msg::ClaudeExited { key });
-                    }
+                    let req = StartRequest {
+                        worktree: &path,
+                        prompt: &prompt,
+                        resume: resume.as_deref(),
+                        command: &command,
+                        now: wt::timefmt::now(),
+                    };
+                    let (tx, rx) = mpsc::channel();
+                    let mut msgs = vec![worker::start_claude(repo, key, &req, tx)];
+                    // `Msg::ClaudeExited` once it ends; nothing if the start
+                    // failed (the sender is dropped).
+                    msgs.extend(rx.recv().ok());
                     msgs
                 }
                 Effect::StopClaude { key, epoch } => vec![worker::stop_claude(repo, key, epoch)],

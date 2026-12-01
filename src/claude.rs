@@ -22,16 +22,16 @@
 //! previous TUI session is picked up again.
 
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::model::WorktreeKey;
+use crate::{fsutil, timefmt};
 
 /// Arguments `wt` appends to the configured command for a headless run.
 /// The prompt itself is passed on stdin, so it can never be mistaken for an
@@ -151,6 +151,44 @@ impl ClaudeRun {
             .saturating_sub(self.started_at)
             .max(0)
     }
+
+    /// `["4m 12s", "7 turns", "$0.43"]`: elapsed time (as of `now`), then
+    /// turns and cost where known.
+    pub fn summary_facts(&self, now: i64) -> Vec<String> {
+        let mut facts = vec![timefmt::duration(self.elapsed_secs(now))];
+        facts.extend(self.turns.map(|t| match t {
+            1 => "1 turn".to_owned(),
+            n => format!("{n} turns"),
+        }));
+        facts.extend(self.cost_display());
+        facts
+    }
+
+    fn from_parts(
+        record: RunRecord,
+        state: RunState,
+        exit_code: Option<i32>,
+        finished_at: Option<i64>,
+        stream: StreamInfo,
+    ) -> Self {
+        let result = stream.result.unwrap_or_default();
+        Self {
+            prompt: record.prompt,
+            started_at: record.started_at,
+            pid: record.pid,
+            resumed: record.resumed,
+            state,
+            exit_code,
+            finished_at,
+            session_id: stream.session_id,
+            activity: stream.activity,
+            result: result.text,
+            turns: result.turns,
+            cost_micros: result.cost_micros,
+            duration_ms: result.duration_ms,
+            permission_denials: result.denials,
+        }
+    }
 }
 
 /// What `wt` records in `run.json`.
@@ -188,13 +226,10 @@ pub fn run_argv(command: &[String], resume: Option<&str>) -> Vec<String> {
     argv
 }
 
-/// argv of an interactive session: `command` + optional `--resume <id>`.
+/// argv of an interactive session: `command` (see
+/// [`crate::config::Config::claude_argv`]) + optional `--resume <id>`.
 pub fn interactive_argv(command: &[String], resume: Option<&str>) -> Vec<String> {
-    let mut argv = if command.is_empty() {
-        vec![DEFAULT_PROGRAM.to_owned()]
-    } else {
-        command.to_vec()
-    };
+    let mut argv = command.to_vec();
     if let Some(id) = resume {
         argv.push("--resume".to_owned());
         argv.push(id.to_owned());
@@ -212,26 +247,24 @@ pub fn read(dir: &Path) -> Result<Option<ClaudeRun>> {
 /// [`read`] with an explicit liveness check (for tests).
 pub fn read_with(dir: &Path, alive: impl Fn(u32) -> bool) -> Result<Option<ClaudeRun>> {
     let record_path = dir.join(RECORD_FILE);
-    let record: RunRecord = match fs::read_to_string(&record_path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| Error::Invalid(format!("cannot parse {}: {e}", record_path.display())))?,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::io(record_path, e)),
+    let Some(text) = read_optional(&record_path)? else {
+        return Ok(None);
     };
+    let record: RunRecord = serde_json::from_str(&text)
+        .map_err(|e| Error::Invalid(format!("cannot parse {}: {e}", record_path.display())))?;
 
     let exit_path = dir.join(EXIT_FILE);
     let exit_code = read_optional(&exit_path)?.and_then(|s| s.trim().parse::<i32>().ok());
     let stopped_path = dir.join(STOPPED_FILE);
-    let stopped = stopped_path.exists();
     let stream_path = dir.join(STREAM_FILE);
     let stream =
         scan_stream(&stream_path, record.cwd.as_deref()).map_err(|e| Error::io(&stream_path, e))?;
 
-    let failed = |code: i32| code != 0 || stream.result.as_ref().is_some_and(|r| r.is_error);
-    let (state, finished_at) = if stopped {
+    let (state, finished_at) = if stopped_path.exists() {
         (RunState::Stopped, mtime(&stopped_path))
     } else if let Some(code) = exit_code {
-        let state = if failed(code) {
+        let is_error = stream.result.as_ref().is_some_and(|r| r.is_error);
+        let state = if code != 0 || is_error {
             RunState::Failed
         } else {
             RunState::Succeeded
@@ -244,29 +277,7 @@ pub fn read_with(dir: &Path, alive: impl Fn(u32) -> bool) -> Result<Option<Claud
         (RunState::Interrupted, None)
     };
 
-    let mut run = ClaudeRun {
-        prompt: record.prompt,
-        started_at: record.started_at,
-        pid: record.pid,
-        resumed: record.resumed,
-        state,
-        exit_code,
-        finished_at,
-        session_id: stream.session_id,
-        activity: stream.activity,
-        result: None,
-        turns: None,
-        cost_micros: None,
-        duration_ms: None,
-        permission_denials: 0,
-    };
-    if let Some(r) = stream.result {
-        run.result = r.text;
-        run.turns = r.turns;
-        run.cost_micros = r.cost_micros;
-        run.duration_ms = r.duration_ms;
-        run.permission_denials = r.denials;
-    }
+    let mut run = ClaudeRun::from_parts(record, state, exit_code, finished_at, stream);
     if run.state == RunState::Failed && run.result.as_deref().is_none_or(str::is_empty) {
         run.result = stderr_summary(&dir.join(STDERR_FILE))
             .or_else(|| exit_code.map(|code| format!("claude exited with status {code}")));
@@ -285,8 +296,9 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
 /// Modification time of `path` in unix seconds.
 fn mtime(path: &Path) -> Option<i64> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
-    let secs = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    i64::try_from(secs).ok()
+    jiff::Timestamp::try_from(modified)
+        .ok()
+        .map(jiff::Timestamp::as_second)
 }
 
 /// The last few non-empty lines of a stderr log.
@@ -441,7 +453,7 @@ fn relative_to<'a>(arg: &'a str, cwd: Option<&Path>) -> &'a str {
 }
 
 /// First non-blank line of `text`, trimmed and capped in length.
-fn first_line(text: &str) -> String {
+pub fn first_line(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty());
     line.unwrap_or_default()
         .chars()
@@ -545,7 +557,7 @@ pub fn start(dir: &Path, req: &StartRequest<'_>) -> Result<(ClaudeRun, Child)> {
     };
     record.pid = Some(child.id());
     write_record(dir, &record)?;
-    let run = read(dir)?.ok_or_else(|| Error::Invalid("run vanished after start".to_owned()))?;
+    let run = ClaudeRun::from_parts(record, RunState::Running, None, None, StreamInfo::default());
     Ok((run, child))
 }
 
@@ -588,29 +600,24 @@ fn detach(cmd: &mut Command) {
 fn detach(_cmd: &mut Command) {}
 
 fn write_record(dir: &Path, record: &RunRecord) -> Result<()> {
-    let path = dir.join(RECORD_FILE);
     let body = serde_json::to_vec_pretty(record)
         .map_err(|e| Error::Invalid(format!("cannot serialize run record: {e}")))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| Error::io(dir, e))?;
-    tmp.write_all(&body)
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(|e| Error::io(tmp.path(), e))?;
-    tmp.persist(&path).map_err(|e| Error::io(&path, e.error))?;
-    Ok(())
+    fsutil::write_atomic(dir, &dir.join(RECORD_FILE), &body)
 }
 
-/// Stop the run in `dir`: record the stop, then SIGTERM its process group.
-pub fn stop(dir: &Path) -> Result<()> {
-    let run = read(dir)?.ok_or_else(|| Error::Invalid("no Claude run here".to_owned()))?;
-    if !run.is_running() {
-        return Ok(());
-    }
+/// Stop the run in `dir` if it is in progress: record the stop, then
+/// SIGTERM its process group. Returns whether there was a run to stop; a
+/// missing or unreadable run counts as none.
+pub fn stop(dir: &Path) -> Result<bool> {
+    let Some(run) = read(dir).ok().flatten().filter(ClaudeRun::is_running) else {
+        return Ok(false);
+    };
     let marker = dir.join(STOPPED_FILE);
     fs::write(&marker, b"").map_err(|e| Error::io(&marker, e))?;
-    match run.pid {
-        Some(pid) => terminate_group(pid, dir),
-        None => Ok(()),
+    if let Some(pid) = run.pid {
+        terminate_group(pid, dir)?;
     }
+    Ok(true)
 }
 
 /// SIGTERM the process group led by `pid` — only if `pid` still is the
@@ -671,10 +678,8 @@ fn wrapper_alive(_pid: u32, _dir: &Path) -> bool {
 /// Stop the run in `dir` if it is in progress, then delete the directory.
 /// Used when the worktree goes away. A missing directory is fine.
 pub fn discard(dir: &Path) -> Result<()> {
-    if read(dir).ok().flatten().is_some_and(|run| run.is_running()) {
-        // Best effort: the directory goes either way.
-        let _ = stop(dir);
-    }
+    // Best effort: the directory goes either way.
+    let _ = stop(dir);
     remove_dir(dir)
 }
 
@@ -922,7 +927,7 @@ mod tests {
                 "--verbose"
             ]
         );
-        assert_eq!(interactive_argv(&[], None), ["claude"]);
+        assert_eq!(interactive_argv(&cmd[..1], None), ["claude"]);
     }
 
     #[test]

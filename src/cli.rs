@@ -402,14 +402,16 @@ fn cmd_list(
         .into_iter()
         .filter(|e| state.is_none_or(|s| e.meta.state == s))
         .collect();
-    let statuses: Vec<StatusResult> = entries
+    let (statuses, runs): (Vec<StatusResult>, Vec<Option<ClaudeRun>>) = entries
         .par_iter()
         .map(|e| {
-            let skip = e.info.is_bare || e.info.prunable.is_some();
-            (!skip).then(|| ws.repo.status(&e.info.path).map_err(|err| err.to_string()))
+            let status = e
+                .info
+                .has_checkout()
+                .then(|| ws.repo.status(&e.info.path).map_err(|err| err.to_string()));
+            (status, claude_run(&ws, e))
         })
-        .collect();
-    let runs: Vec<Option<ClaudeRun>> = entries.iter().map(|e| claude_run(&ws, e)).collect();
+        .unzip();
     if json {
         let items: Vec<ListItem<'_>> = entries
             .iter()
@@ -727,7 +729,7 @@ fn read_stdin() -> anyhow::Result<String> {
 fn cmd_show(ctx: &Ctx, query: Option<&str>, out: &mut dyn Write) -> anyhow::Result<()> {
     let ws = ctx.workspace()?;
     let entry = ws.resolve_or_current(query, &ctx.cwd)?;
-    let live = !entry.info.is_bare && entry.info.prunable.is_none();
+    let live = entry.info.has_checkout();
     let status = live.then(|| ws.repo.status(&entry.info.path));
     let commits = if live {
         ws.repo
@@ -853,12 +855,8 @@ fn render_show(
 /// `  claude   done · 4m 12s · 7 turns · $0.43` plus prompt, activity or
 /// result, indented.
 fn render_show_claude(s: &mut String, run: &ClaudeRun, now: i64) {
-    let mut facts = vec![
-        run.state.label().to_owned(),
-        timefmt::duration(run.elapsed_secs(now)),
-    ];
-    facts.extend(run.turns.map(|t| format!("{t} turns")));
-    facts.extend(run.cost_display());
+    let mut facts = vec![run.state.label().to_owned()];
+    facts.extend(run.summary_facts(now));
     let _ = writeln!(s, "  {:<9}{}", "claude", facts.join(" · "));
     let _ = writeln!(s, "    prompt: {}", run.prompt.trim());
     if run.is_running() {
@@ -903,12 +901,7 @@ fn cmd_rm(
         .is_some_and(|cur| cur.info.key == entry.info.key);
 
     let run_dir = claude::run_dir(&ws.repo.common_dir, &entry.info.key);
-    if claude::read(&run_dir)
-        .ok()
-        .flatten()
-        .is_some_and(|r| r.is_running())
-    {
-        claude::stop(&run_dir).context("cannot stop the Claude run in this worktree")?;
+    if claude::stop(&run_dir).context("cannot stop the Claude run in this worktree")? {
         writeln!(out, "Stopped the Claude run in {name}")?;
     }
     ws.repo.remove_worktree(&entry.info.path, force)?;
@@ -943,13 +936,7 @@ fn cmd_rm(
 fn cmd_prune(ctx: &Ctx, out: &mut dyn Write) -> anyhow::Result<()> {
     let ws = ctx.workspace()?;
     let mut meta_file = ws.load_meta()?;
-    let runs = worker::prune_all(&ws.repo)?;
-    let live: Vec<_> = ws
-        .repo
-        .list_worktrees()?
-        .into_iter()
-        .map(|w| w.key)
-        .collect();
+    let (live, runs) = worker::prune_all(&ws.repo)?;
     let dropped = meta_file.retain_live(&live);
     if dropped > 0 {
         ws.save_meta(&meta_file)?;

@@ -180,9 +180,19 @@ pub fn focus_input() -> Style {
 pub fn claude(state: RunState) -> Style {
     match state {
         RunState::Running => Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-        RunState::Succeeded => Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+        RunState::Succeeded => toast(ToastLevel::Success),
         RunState::Failed | RunState::Interrupted => error(),
         RunState::Stopped => warning(),
+    }
+}
+
+/// Glyph of a Claude run: the spinner frame of `tick` while running,
+/// [`CLAUDE_GLYPH`] once finished.
+pub fn claude_glyph(state: RunState, tick: u64) -> &'static str {
+    if state == RunState::Running {
+        spinner(tick)
+    } else {
+        CLAUDE_GLYPH
     }
 }
 

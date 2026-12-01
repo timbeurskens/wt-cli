@@ -100,18 +100,14 @@ impl Worker {
                 let command = Arc::clone(&self.claude_command);
                 let tx = self.tx.clone();
                 self.spawn_job(move |repo| {
-                    let (msg, child) = start_claude(
-                        repo,
-                        key.clone(),
-                        &path,
-                        &prompt,
-                        resume.as_deref(),
-                        &command,
-                    );
-                    if let Some(child) = child {
-                        wait_for_exit(child, key, tx);
-                    }
-                    msg
+                    let req = StartRequest {
+                        worktree: &path,
+                        prompt: &prompt,
+                        resume: resume.as_deref(),
+                        command: &command,
+                        now: timefmt::now(),
+                    };
+                    start_claude(repo, key, &req, tx)
                 });
             }
             Effect::StopClaude { key, epoch } => {
@@ -215,14 +211,8 @@ pub fn remove_worktree_and_branch(
     branch: Option<&str>,
 ) -> Result<(), String> {
     let run_dir = claude::run_dir(&repo.common_dir, key);
-    if claude::read(&run_dir)
-        .ok()
-        .flatten()
-        .is_some_and(|r| r.is_running())
-    {
-        // Best effort: removal proceeds (and fails on its own) either way.
-        let _ = claude::stop(&run_dir);
-    }
+    // Best effort: removal proceeds (and fails on its own) either way.
+    let _ = claude::stop(&run_dir);
     repo.remove_worktree(path, force)
         .map_err(|e| err_string(&e))?;
     // The record is only bookkeeping; a leftover is dropped by `prune`.
@@ -245,13 +235,15 @@ pub fn prune(repo: &Repo) -> Msg {
 }
 
 /// `git worktree prune` plus [`claude::retain_live`] against the remaining
-/// worktrees; returns the number of Claude runs discarded. Shared with the CLI.
-pub fn prune_all(repo: &Repo) -> crate::Result<usize> {
+/// worktrees; returns their keys and the number of Claude runs discarded.
+/// Shared with the CLI.
+pub fn prune_all(repo: &Repo) -> crate::Result<(Vec<WorktreeKey>, usize)> {
     repo.prune()?;
     // Everything git still lists survives (e.g. locked worktrees, which
     // `git worktree prune` keeps).
     let live: Vec<WorktreeKey> = repo.list_worktrees()?.into_iter().map(|w| w.key).collect();
-    claude::retain_live(&repo.common_dir, &live)
+    let runs = claude::retain_live(&repo.common_dir, &live)?;
+    Ok((live, runs))
 }
 
 /// Read the Claude run of `key` → `Msg::Claude` (epoch echoed).
@@ -260,40 +252,17 @@ pub fn load_claude(repo: &Repo, key: WorktreeKey, epoch: u64) -> Msg {
     Msg::Claude { key, epoch, result }
 }
 
-/// Start a detached Claude run in `path` → `Msg::ClaudeStarted`, plus the
-/// wrapper process for the caller to wait on (see [`wait_for_exit`]).
-pub fn start_claude(
-    repo: &Repo,
-    key: WorktreeKey,
-    path: &Path,
-    prompt: &str,
-    resume: Option<&str>,
-    command: &[String],
-) -> (Msg, Option<Child>) {
+/// Start a detached Claude run → `Msg::ClaudeStarted`, then (via
+/// [`wait_for_exit`] on `tx`) `Msg::ClaudeExited` once it ends.
+pub fn start_claude(repo: &Repo, key: WorktreeKey, req: &StartRequest<'_>, tx: Sender<Msg>) -> Msg {
     let dir = claude::run_dir(&repo.common_dir, &key);
-    let req = StartRequest {
-        worktree: path,
-        prompt,
-        resume,
-        command,
-        now: timefmt::now(),
-    };
-    match claude::start(&dir, &req) {
-        Ok((run, child)) => (
-            Msg::ClaudeStarted {
-                key,
-                result: Ok(run),
-            },
-            Some(child),
-        ),
-        Err(e) => (
-            Msg::ClaudeStarted {
-                key,
-                result: Err(err_string(&e)),
-            },
-            None,
-        ),
-    }
+    let result = claude::start(&dir, req)
+        .map(|(run, child)| {
+            wait_for_exit(child, key.clone(), tx);
+            run
+        })
+        .map_err(|e| err_string(&e));
+    Msg::ClaudeStarted { key, result }
 }
 
 /// Reap `child` on a dedicated thread (no zombie is left behind) and report

@@ -14,7 +14,7 @@ use crate::app::{
     App, BINDINGS, ClaudeField, ClaudeForm, ConfirmKind, Input, MetaField, MetaForm, Mode,
     NewField, NewForm,
 };
-use crate::claude::{self, ClaudeRun, RunState};
+use crate::claude::{ClaudeRun, RunState};
 use crate::meta::WorkState;
 use crate::timefmt;
 
@@ -124,28 +124,25 @@ fn help_lines() -> Vec<Line<'static>> {
     out.push(Line::from(states));
     out.push(Line::default());
     out.push(Line::styled("Claude runs", theme::heading()));
-    out.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled(
-            format!("{} running", theme::spinner(0)),
-            theme::claude(RunState::Running),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!("{} done", theme::CLAUDE_GLYPH),
-            theme::claude(RunState::Succeeded),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!("{} failed", theme::CLAUDE_GLYPH),
-            theme::claude(RunState::Failed),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!("{} stopped", theme::CLAUDE_GLYPH),
-            theme::claude(RunState::Stopped),
-        ),
-    ]));
+    out.push(Line::from(
+        [
+            RunState::Running,
+            RunState::Succeeded,
+            RunState::Failed,
+            RunState::Stopped,
+        ]
+        .into_iter()
+        .flat_map(|state| {
+            [
+                Span::raw("  "),
+                Span::styled(
+                    format!("{} {}", theme::claude_glyph(state, 0), state.label()),
+                    theme::claude(state),
+                ),
+            ]
+        })
+        .collect::<Vec<_>>(),
+    ));
     out.push(Line::default());
     out.push(Line::styled("Git badges", theme::heading()));
     out.push(Line::from(vec![
@@ -380,22 +377,26 @@ fn form_bottom(action: &'static str) -> Line<'static> {
     line
 }
 
+/// `◀ value ▶` of a choice field cycled with ←/→ (arrows lit when focused).
+fn choice_value(value: Span<'static>, focused: bool) -> Line<'static> {
+    let arrow = if focused { theme::key() } else { theme::dim() };
+    Line::from(vec![
+        Span::styled("◀ ", arrow),
+        value,
+        Span::styled(" ▶", arrow),
+    ])
+}
+
 fn render_meta_form(frame: &mut Frame, area: Rect, form: &MetaForm) -> Option<Position> {
     let focus = form.focus;
     let state_focused = focus == MetaField::State;
-    let arrow = if state_focused {
-        theme::key()
-    } else {
-        theme::dim()
-    };
-    let state_value = Line::from(vec![
-        Span::styled("◀ ", arrow),
+    let state_value = choice_value(
         Span::styled(
             format!("{} {}", form.state.icon(), form.state),
             theme::state(form.state),
         ),
-        Span::styled(" ▶", arrow),
-    ]);
+        state_focused,
+    );
     let rows = [
         Row::Text(Line::default()),
         Row::Input {
@@ -527,7 +528,6 @@ fn render_claude_form(
     ];
     if form.session.is_some() {
         let focused = form.focus == ClaudeField::Session;
-        let arrow = if focused { theme::key() } else { theme::dim() };
         let choice = if form.continue_session {
             "continue the last run's session"
         } else {
@@ -535,16 +535,12 @@ fn render_claude_form(
         };
         rows.push(Row::Value {
             label: "Session",
-            value: Line::from(vec![
-                Span::styled("◀ ", arrow),
-                Span::styled(choice, theme::bold()),
-                Span::styled(" ▶", arrow),
-            ]),
+            value: choice_value(Span::styled(choice, theme::bold()), focused),
             focused,
         });
     }
     rows.push(Row::Text(Line::default()));
-    let argv = claude::interactive_argv(&app.config.claude_argv(), None);
+    let argv = app.config.claude_argv();
     let path = display_path(&form.path, app.path_ctx.home.as_deref());
     rows.push(Row::Wrapped(
         Line::raw(format!(

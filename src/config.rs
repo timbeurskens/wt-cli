@@ -215,14 +215,7 @@ impl Config {
     /// [`Config::claude_command`] split into argv with `shell_words`
     /// (whitespace splitting on parse error); blank → `["claude"]`.
     pub fn claude_argv(&self) -> Vec<String> {
-        let command = self.claude_command.trim();
-        let argv = shell_words::split(command)
-            .unwrap_or_else(|_| command.split_whitespace().map(str::to_owned).collect());
-        if argv.is_empty() {
-            vec![crate::claude::DEFAULT_PROGRAM.to_owned()]
-        } else {
-            argv
-        }
+        split_command(&self.claude_command, crate::claude::DEFAULT_PROGRAM)
     }
 
     /// Resolve the shell program per the rules on [`Config::shell`].
@@ -256,13 +249,21 @@ fn first_non_blank<'a>(candidates: impl IntoIterator<Item = Option<&'a str>>) ->
         .find(|s| !s.is_empty())
 }
 
-/// Split `command` into argv and insert `path` (see [`Config::editor`]).
-fn build_editor_argv(command: &str, path: &Path) -> Vec<String> {
-    let mut argv = shell_words::split(command)
+/// Split a configured `command` into argv with `shell_words` (whitespace
+/// splitting on parse error); blank → `[fallback]`.
+fn split_command(command: &str, fallback: &str) -> Vec<String> {
+    let argv = shell_words::split(command)
         .unwrap_or_else(|_| command.split_whitespace().map(str::to_owned).collect());
     if argv.is_empty() {
-        argv.push(FALLBACK_EDITOR.to_owned());
+        vec![fallback.to_owned()]
+    } else {
+        argv
     }
+}
+
+/// Split `command` into argv and insert `path` (see [`Config::editor`]).
+fn build_editor_argv(command: &str, path: &Path) -> Vec<String> {
+    let mut argv = split_command(command, FALLBACK_EDITOR);
     let path = path.to_string_lossy();
     if argv.iter().any(|a| a.contains(PATH_PLACEHOLDER)) {
         for arg in &mut argv {

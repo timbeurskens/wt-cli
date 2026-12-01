@@ -7,8 +7,8 @@ use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use super::{display_path, theme, truncate, truncate_start};
-use crate::app::App;
-use crate::claude::{ClaudeRun, RunState};
+use crate::app::{App, ClaudeStatus};
+use crate::claude::{self, ClaudeRun, RunState};
 use crate::git::{FileChange, StatusSummary};
 use crate::meta::WorktreeMeta;
 use crate::model::{GitSnapshot, Load, Worktree};
@@ -219,33 +219,29 @@ fn status_spans(snapshot: &Load<GitSnapshot>) -> Vec<Span<'static>> {
 /// The worktree's Claude run: status line, prompt, then the current
 /// activity (running) or the result (finished). Empty without a run.
 fn claude_section(app: &App, wt: &Worktree, width: usize) -> Vec<Line<'static>> {
-    let key = &wt.info.key;
-    let starting = app.claude_starting(key);
-    let Some(run) = app.claude_of(key).filter(|_| !starting) else {
-        if !starting {
-            return Vec::new();
+    let run = match app.claude_status(&wt.info.key) {
+        None => return Vec::new(),
+        Some(ClaudeStatus::Starting) => {
+            return vec![
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("Claude  ", theme::heading()),
+                    Span::styled(
+                        format!("{} starting…", theme::spinner(app.tick)),
+                        theme::claude(RunState::Running),
+                    ),
+                ]),
+            ];
         }
-        return vec![
-            Line::default(),
-            Line::from(vec![
-                Span::styled("Claude  ", theme::heading()),
-                Span::styled(
-                    format!("{} starting…", theme::spinner(app.tick)),
-                    theme::claude(RunState::Running),
-                ),
-            ]),
-        ];
+        Some(ClaudeStatus::Run(run)) => run,
     };
     let value_width = width.saturating_sub(LABEL_WIDTH);
     let mut out = vec![Line::default(), claude_status_line(app, run)];
-    let prompt = run
-        .prompt
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or_default();
     out.push(field(
         "prompt",
-        vec![Span::raw(truncate(prompt.trim(), value_width).into_owned())],
+        vec![Span::raw(
+            truncate(&claude::first_line(&run.prompt), value_width).into_owned(),
+        )],
     ));
 
     if run.is_running() {
@@ -301,25 +297,18 @@ fn claude_section(app: &App, wt: &Worktree, width: usize) -> Vec<Line<'static>> 
 
 /// `Claude  ✻ done · 4m 12s · 12 turns · $0.43`.
 fn claude_status_line(app: &App, run: &ClaudeRun) -> Line<'static> {
-    let style = theme::claude(run.state);
-    let glyph = if run.is_running() {
-        theme::spinner(app.tick)
-    } else {
-        theme::CLAUDE_GLYPH
-    };
     let mut spans = vec![
         Span::styled("Claude  ", theme::heading()),
-        Span::styled(format!("{glyph} {}", run.state.label()), style),
+        Span::styled(
+            format!(
+                "{} {}",
+                theme::claude_glyph(run.state, app.tick),
+                run.state.label()
+            ),
+            theme::claude(run.state),
+        ),
     ];
-    let mut facts = vec![timefmt::duration(run.elapsed_secs(app.now))];
-    if let Some(turns) = run.turns {
-        facts.push(if turns == 1 {
-            "1 turn".to_owned()
-        } else {
-            format!("{turns} turns")
-        });
-    }
-    facts.extend(run.cost_display());
+    let mut facts = run.summary_facts(app.now);
     if run.state.is_finished()
         && let Some(finished) = run.finished_at
     {

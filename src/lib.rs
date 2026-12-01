@@ -11,7 +11,7 @@
 //!  workspace.rs               blocking façade combining repo + config + metadata
 //!  git/*, meta/*, config.rs   git plumbing, metadata store, configuration
 //!  claude.rs                  detached headless Claude Code runs per worktree
-//!  model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs   leaf utilities
+//!  model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs, fsutil.rs   leaf utilities
 //! ```
 
 pub mod app;
@@ -19,6 +19,7 @@ pub mod claude;
 pub mod cli;
 pub mod config;
 pub mod error;
+pub mod fsutil;
 pub mod fuzzy;
 pub mod git;
 pub mod meta;

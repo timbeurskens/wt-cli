@@ -22,7 +22,7 @@ use ratatui::widgets::{ListState, Paragraph};
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Input, Mode};
+use crate::app::{App, ClaudeStatus, Input, Mode};
 use crate::claude::RunState;
 use crate::meta::WorkState;
 use crate::model::{GitSnapshot, Load, WorktreeKey};
@@ -438,19 +438,14 @@ fn git_badges(snapshot: &Load<GitSnapshot>) -> Vec<Span<'static>> {
 /// Claude status badge of a worktree: a spinner while starting or running,
 /// else [`theme::CLAUDE_GLYPH`] coloured by outcome; `None` without a run.
 fn claude_badge(app: &App, key: &WorktreeKey) -> Option<Span<'static>> {
-    if app.claude_starting(key) {
-        return Some(Span::styled(
-            theme::spinner(app.tick),
-            theme::claude(RunState::Running),
-        ));
-    }
-    let run = app.claude_of(key)?;
-    let glyph = if run.is_running() {
-        theme::spinner(app.tick)
-    } else {
-        theme::CLAUDE_GLYPH
+    let state = match app.claude_status(key)? {
+        ClaudeStatus::Starting => RunState::Running,
+        ClaudeStatus::Run(run) => run.state,
     };
-    Some(Span::styled(glyph, theme::claude(run.state)))
+    Some(Span::styled(
+        theme::claude_glyph(state, app.tick),
+        theme::claude(state),
+    ))
 }
 
 /// Total display width of `spans`.
