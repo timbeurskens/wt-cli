@@ -1,0 +1,219 @@
+# wt
+
+A terminal UI for managing **git worktrees** together with **why they exist**
+and **where they are in your workflow**.
+
+`git worktree` makes it cheap to keep several branches checked out at once —
+a feature, a hotfix, a review, an experiment. After a week you have eight
+directories and no idea which ones still matter. `wt` keeps a purpose, a
+workflow state, tags, a link and notes next to every worktree, shows them
+together with live git status, and lets you jump into any of them with one
+key.
+
+The screen shows a header with per-state counts, the worktree list on the
+left, a detail pane (purpose, tags, link, git status, recent commits, notes)
+on the right — stacked vertically on narrow terminals — and context-sensitive
+key hints at the bottom.
+
+## Features
+
+- **Purpose & workflow state** per worktree: `active`, `review`, `blocked`,
+  `planned`, `paused`, `done` — plus tags, an issue/PR link, free-form notes
+  (edited in your `$EDITOR`) and pinning.
+- **Live git status** for every worktree, loaded in parallel in the
+  background: staged / modified / untracked / conflicted counts,
+  ahead/behind upstream, recent commits.
+- **Smart sort**: pinned first, then by state (active → done), then by most
+  recent activity. Also sort by recency, name or state.
+- **Fuzzy filter** (`/`) over name, branch, purpose, tags, state and path.
+- **Create** worktrees with branch suggestions; paths follow a configurable
+  template. **Remove** (optionally with the branch), **lock**, **prune**.
+- **Jump**: press Enter and your shell `cd`s into the worktree (with the
+  shell integration). Open an editor or a shell in a worktree, copy its path
+  (OSC 52, works over SSH), open its link in the browser.
+- **Scriptable CLI** for everything (`wt list --json`, `wt new`, `wt set`, …).
+
+## Install
+
+```sh
+cargo install --path .
+```
+
+Requires `git` ≥ 2.36 on `PATH` and Rust ≥ 1.85 to build.
+
+### Shell integration
+
+A child process cannot change its parent shell's directory, so `wt` ships a
+tiny wrapper function. Add one line to your shell's startup file:
+
+```sh
+# ~/.zshrc
+eval "$(wt init zsh)"
+
+# ~/.bashrc
+eval "$(wt init bash)"
+
+# ~/.config/fish/config.fish
+wt init fish | source
+```
+
+The wrapper runs `wt --cd-file <tmp> "$@"` and `cd`s into whatever path `wt`
+wrote there: the worktree chosen with Enter in the TUI, or the target of
+`wt go` / `wt new`. Exit codes are preserved.
+
+Shell completions: `wt completions zsh > ~/.zfunc/_wt` (also `bash`, `fish`,
+`elvish`, `powershell`).
+
+## TUI keys
+
+Run `wt` anywhere inside a repository. Press `?` for this table in-app.
+
+| Keys | Action |
+|---|---|
+| **Navigate** | |
+| `j` / `↓`, `k` / `↑` | Move down / up |
+| `g` / `Home`, `G` / `End` | Go to top / bottom |
+| `Ctrl-d` / `PgDn`, `Ctrl-u` / `PgUp` | Page down / up |
+| `Enter` | `cd` into the worktree and exit |
+| **Worktree** | |
+| `n` | New worktree |
+| `d` / `Delete` | Remove worktree (`f` force, `b` also delete branch) |
+| `l` | Lock / unlock |
+| `o` | Open in editor |
+| `t` | Open a shell here |
+| `y` | Copy path to clipboard |
+| `u` | Open link |
+| `P` | Prune stale worktrees and orphaned metadata |
+| **Organize** | |
+| `e` | Edit purpose, state, tags, link |
+| `N` | Edit notes in your editor |
+| `s` | Pick state |
+| `>` / `.`, `<` / `,` | Next / previous state |
+| `p` | Pin / unpin |
+| **View** | |
+| `/` | Filter (Enter keeps it, Esc clears it) |
+| `Esc` | Clear filter |
+| `S` | Cycle sort order (smart → recent → name → state) |
+| `H` | Show / hide `done` worktrees |
+| `r` / `F5` | Refresh |
+| **General** | |
+| `?` | Help |
+| `q` / `Ctrl-c` | Quit |
+
+In forms: `Tab` / `Shift-Tab` (or `↓` / `↑`) move between fields, `Enter`
+submits, `Esc` cancels; on the edit form's state field `←` / `→` (or `Space`)
+change the state. In the new-worktree form, `Ctrl-n` / `Ctrl-p` pick from
+matching existing branches and `Tab` accepts a suggestion. In the state
+picker, `j` / `k` move, `Enter` applies and `1`–`6` pick a state directly.
+In the remove dialog, `f` toggles force, `b` also deletes the branch, and
+`y` / `Enter` confirm.
+
+## CLI
+
+Every subcommand accepts the global options `-C <dir>` (run as if started in
+`<dir>`), `--cd-file <file>` and `--config <file>`. A *query* is matched, in
+order, against the worktree's key (admin directory name, `(main)` for the
+main worktree), branch, directory name and path; failing that, it is
+fuzzy-matched against directory name and branch, and only then against the
+purpose as well.
+
+| Command | Description |
+|---|---|
+| `wt` | Open the TUI. |
+| `wt list [--json] [--state <s>]` (alias `ls`) | Table of worktrees: state, name, purpose, changes (`+staged ~modified ?untracked !conflicted`), ahead/behind (`↑1 ↓2`, `=` in sync), path. `--json` emits a stable machine-readable array. |
+| `wt new <branch> [--base <ref>] [--purpose <text>] [--state <s>] [--tag <t>]… [--path <p>] [--link <url>]` | Check out `<branch>` in a new worktree (created from `--base` / the default base if it does not exist yet), record its metadata and print the path. |
+| `wt go <query>` | `cd` into a worktree (prints the path without shell integration). |
+| `wt path <query>` | Print a worktree's path, e.g. `code "$(wt path login)"`. |
+| `wt set [<query>] [--purpose …] [--state …] [--tag <t>]… [--clear-tags] [--link …] [--clear-link] [--pin \| --unpin] [--notes <text>\|-]` | Update metadata; defaults to the worktree you are in. `--notes -` reads stdin. |
+| `wt show [<query>]` | Details: purpose, state, tags, link, status, recent commits, notes. |
+| `wt rm <query> [--force] [--delete-branch]` (alias `remove`) | Remove a worktree and its metadata (never the main worktree). |
+| `wt prune` | `git worktree prune`, then drop metadata of worktrees that no longer exist. |
+| `wt init <zsh\|bash\|fish>` | Print the shell integration. |
+| `wt completions <shell>` | Print shell completions. |
+| `wt config [--path \| --default]` | Show the effective configuration, its file path, or a commented default file. |
+
+States accept unique prefixes: `wt set --state rev`.
+
+## Configuration
+
+`wt` reads `$WT_CONFIG` if set, else `config.toml` in the platform config
+directory (`~/.config/wt/` on Linux, `~/Library/Application Support/wt/` on
+macOS); `wt config --path` prints the location. Start from the defaults with:
+
+```sh
+mkdir -p "$(dirname "$(wt config --path)")"
+wt config --default > "$(wt config --path)"
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `worktree_path` | `"{repo_parent}/{repo}.worktrees/{branch}"` | Template for new worktree paths. Placeholders: `{repo}`, `{repo_parent}`, `{repo_root}`, `{branch}` (sanitized: `feat/x` → `feat-x`), `{home}`; `~/` and `$VARS` expand; relative results are resolved against the repo root. |
+| `default_base` | `""` | Start point for new branches. Empty: `origin/HEAD`, else the first of `main`, `master`, `trunk`, `develop`. |
+| `editor` | `""` | Editor command (may include arguments; `{path}` marks where the path goes, else it is appended). Empty: `$VISUAL`, `$EDITOR`, `vi`. |
+| `editor_in_terminal` | `true` | Suspend the TUI while the editor runs. Set `false` for GUI editors (`code`, `zed`). |
+| `shell` | `""` | Shell for "open shell here". Empty: `$SHELL`, then `/bin/sh`. |
+| `refresh_interval_secs` | `30` | Automatic status refresh interval; `0` disables (focus changes and `r` still refresh). |
+| `hide_done` | `false` | Hide `done` worktrees at startup. |
+| `recent_commits` | `10` | Commits shown in the detail pane. |
+
+Unknown keys are rejected so typos surface immediately.
+
+## Where metadata lives
+
+Metadata is stored per repository in **`$GIT_COMMON_DIR/wt/meta.toml`**
+(usually `<main worktree>/.git/wt/meta.toml`):
+
+- it is **shared by every worktree** of the repository — all worktrees have
+  the same common git directory;
+- it is **never committed** and needs no `.gitignore` entry, because it lives
+  inside `.git`;
+- it **disappears with the repository**, so nothing is left behind;
+- worktrees are keyed by git's **administrative name**
+  (`.git/worktrees/<name>`), which survives `git worktree move`, unlike paths
+  or branch names.
+
+The file is plain, human-editable TOML and is written atomically (temp file +
+rename). `wt prune` drops entries for worktrees that no longer exist.
+
+## Design
+
+```
+ main.rs / cli.rs           entry points (TUI + scriptable subcommands)
+ runtime.rs / worker.rs     event loop, terminal, background git jobs   (I/O)
+ ui/*                       pure rendering of `App` into a ratatui Frame
+ app/*                      pure state machine: keys/messages -> state + effects
+ workspace.rs               blocking façade combining repo + config + metadata
+ git/*, meta/*, config.rs   git plumbing, metadata store, configuration
+ model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs   leaf utilities
+```
+
+- **Elm-style core.** `App` is plain data plus pure transitions:
+  `handle_key`, `handle_paste` and `handle_msg` update state and return a list
+  of `Effect`s; they never perform I/O or read the clock. The whole
+  interaction model is unit-tested without a terminal or a repository.
+- **Effects at the edge.** The runtime executes effects: git work runs on a
+  rayon pool (one job per worktree for status, so one slow checkout never
+  blocks the rest) and reports back as `Msg`s over a channel; terminal-bound
+  effects (editor, shell, clipboard) and metadata saves run on the main
+  thread, suspending and restoring the terminal around child processes.
+- **Rendering** is a pure function of `&App` with ratatui; the terminal is
+  restored on exit and on panic.
+- **Git via the CLI.** `wt` drives the `git` executable (porcelain `-z`
+  output, `GIT_OPTIONAL_LOCKS=0` so background refreshes never contend with
+  your own git commands) rather than a library, so worktree semantics match
+  `git worktree` exactly.
+- **Crates over custom code**: ratatui + crossterm (terminal), tui-input
+  (text fields), nucleo-matcher (fuzzy matching), jiff (time), clap +
+  clap_complete (CLI), serde/toml/serde_json, tempfile (atomic writes),
+  open (URLs), directories, shell-words / shellexpand / path-clean.
+
+## Development
+
+```sh
+cargo test                      # unit + CLI integration tests (needs git)
+cargo clippy --all-targets      # pedantic lints are enabled in Cargo.toml
+```
+
+## License
+
+MIT

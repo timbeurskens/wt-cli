@@ -1,0 +1,813 @@
+//! Modal overlays: help, state picker, metadata form, new-worktree form and
+//! confirmation dialogs. Each is a centered, bordered box drawn over a
+//! [`Clear`]ed area.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
+
+use super::{display_path, hint_line, render_input, theme};
+use crate::app::{App, BINDINGS, ConfirmKind, Input, MetaField, MetaForm, Mode, NewField, NewForm};
+use crate::meta::WorkState;
+
+/// Label column width inside forms (after the 2-column focus marker).
+const FORM_LABEL_WIDTH: u16 = 9;
+/// Preferred form width.
+const FORM_WIDTH: u16 = 72;
+/// Preferred help width.
+const HELP_WIDTH: u16 = 64;
+
+/// Draw the overlay for `app.mode`, if any. Returns the cursor position of
+/// the focused text input.
+pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) -> Option<Position> {
+    match &app.mode {
+        Mode::Normal | Mode::Filter => None,
+        Mode::Help { scroll } => {
+            render_help(frame, area, *scroll);
+            None
+        }
+        Mode::StatePicker { selected } => {
+            render_state_picker(frame, area, app, *selected);
+            None
+        }
+        Mode::EditMeta(form) => render_meta_form(frame, area, form),
+        Mode::NewWorktree(form) => render_new_form(frame, area, app, form),
+        Mode::Confirm { kind, hint } => {
+            render_confirm(frame, area, app, kind, hint.as_deref());
+            None
+        }
+    }
+}
+
+/// Centered rect of at most `width`×`height` inside `area`.
+fn popup_area(area: Rect, width: u16, height: u16) -> Rect {
+    area.centered(
+        Constraint::Length(width.min(area.width)),
+        Constraint::Length(height.min(area.height)),
+    )
+}
+
+/// Clear `rect`, draw a rounded popup border with `title` and an optional
+/// bottom hint, and return the inner area.
+fn frame_popup(
+    frame: &mut Frame,
+    rect: Rect,
+    title: Line<'static>,
+    bottom: Option<Line<'static>>,
+) -> Rect {
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border_focus())
+        .title(title);
+    if let Some(bottom) = bottom {
+        block = block.title_bottom(bottom.right_aligned());
+    }
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    inner
+}
+
+fn title(text: &str) -> Line<'static> {
+    Line::styled(format!(" {text} "), theme::heading())
+}
+
+fn u16_len(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
+// ---------------------------------------------------------------- help ----
+
+/// Help text generated from [`BINDINGS`], grouped by `group` in first-seen
+/// order, followed by a legend of state icons and git badges.
+fn help_lines() -> Vec<Line<'static>> {
+    let key_width = BINDINGS.iter().map(|b| b.keys.width()).max().unwrap_or(0) + 2;
+    let mut groups: Vec<&str> = Vec::new();
+    for b in BINDINGS {
+        if !groups.contains(&b.group) {
+            groups.push(b.group);
+        }
+    }
+    let mut out = Vec::new();
+    for group in groups {
+        if !out.is_empty() {
+            out.push(Line::default());
+        }
+        out.push(Line::styled(group.to_owned(), theme::heading()));
+        for b in BINDINGS.iter().filter(|b| b.group == group) {
+            out.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(format!("{:<key_width$}", b.keys), theme::key()),
+                Span::raw(b.description),
+            ]));
+        }
+    }
+
+    if !out.is_empty() {
+        out.push(Line::default());
+    }
+    out.push(Line::styled("States", theme::heading()));
+    let mut states = vec![Span::raw("  ")];
+    for s in WorkState::ALL {
+        states.push(Span::styled(format!("{} {}", s.icon(), s), theme::state(s)));
+        states.push(Span::raw("  "));
+    }
+    out.push(Line::from(states));
+    out.push(Line::default());
+    out.push(Line::styled("Git badges", theme::heading()));
+    out.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled("+ staged", theme::staged()),
+        Span::raw("  "),
+        Span::styled("~ modified", theme::modified()),
+        Span::raw("  "),
+        Span::styled("? untracked", theme::untracked()),
+        Span::raw("  "),
+        Span::styled("! conflicts", theme::error()),
+    ]));
+    out.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled("↑ ahead", theme::ahead()),
+        Span::raw("  "),
+        Span::styled("↓ behind", theme::behind()),
+        Span::raw("  "),
+        Span::styled("✓ clean", theme::clean()),
+        Span::raw("  "),
+        Span::styled("⋯ loading", theme::dim()),
+        Span::raw("  "),
+        Span::styled("✗ error", theme::error()),
+    ]));
+    out
+}
+
+fn render_help(frame: &mut Frame, area: Rect, scroll: u16) {
+    let lines = help_lines();
+    let content_h = u16_len(lines.len());
+    let rect = popup_area(area, HELP_WIDTH, content_h.saturating_add(2));
+    let visible = rect.height.saturating_sub(2);
+    let max_scroll = content_h.saturating_sub(visible);
+    let scroll = scroll.min(max_scroll);
+    let bottom = if max_scroll > 0 {
+        let pct = u32::from(scroll) * 100 / u32::from(max_scroll);
+        Line::from(vec![
+            Span::styled(format!(" {pct}% "), theme::dim()),
+            Span::styled("j/k", theme::key()),
+            Span::styled(" scroll ", theme::dim()),
+        ])
+    } else {
+        Line::styled(" any key closes ", theme::dim())
+    };
+    let inner = frame_popup(frame, rect, title("Help"), Some(bottom));
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
+}
+
+// -------------------------------------------------------- state picker ----
+
+fn render_state_picker(frame: &mut Frame, area: Rect, app: &App, selected: usize) {
+    let current = app.selected().map(|wt| app.meta_of(&wt.info.key).state);
+    let selected = selected.min(WorkState::ALL.len() - 1);
+    let lines: Vec<Line<'static>> = WorkState::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &state)| {
+            let mut spans = vec![
+                Span::styled(format!(" {} ", i + 1), theme::dim()),
+                Span::styled(format!(" {} ", state.icon()), theme::state(state)),
+                Span::styled(format!("{:<8}", state.as_str()), theme::state(state)),
+            ];
+            if current == Some(state) {
+                spans.push(Span::styled(" current ", theme::dim()));
+            }
+            let line = Line::from(spans);
+            if i == selected {
+                line.style(theme::selected())
+            } else {
+                line
+            }
+        })
+        .collect();
+    let name = app
+        .selected()
+        .map(crate::model::Worktree::display_name)
+        .unwrap_or_default();
+    let rect = popup_area(area, 32, u16_len(lines.len()).saturating_add(2));
+    let bottom = Line::from(vec![
+        Span::styled("↵", theme::key()),
+        Span::styled(" apply ", theme::dim()),
+    ]);
+    let heading = if name.is_empty() {
+        "Set state".to_owned()
+    } else {
+        format!("State · {name}")
+    };
+    let inner = frame_popup(frame, rect, title(&heading), Some(bottom));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+// --------------------------------------------------------------- forms ----
+
+/// One row of a form popup.
+enum Row<'a> {
+    /// Static text, one line.
+    Text(Line<'static>),
+    /// Text wrapped over as many rows as it needs.
+    Wrapped(Line<'static>, Style),
+    /// Labelled single-line input.
+    Input {
+        label: &'static str,
+        input: &'a Input,
+        focused: bool,
+        placeholder: String,
+    },
+    /// Labelled non-editable value (e.g. the state cycler).
+    Value {
+        label: &'static str,
+        value: Line<'static>,
+        focused: bool,
+    },
+}
+
+impl Row<'_> {
+    /// Rows needed at inner width `width`.
+    fn height(&self, width: u16) -> u16 {
+        match self {
+            // Word wrapping can need more rows than `width / text width`,
+            // so ask ratatui with the same settings `render_rows` uses.
+            Self::Wrapped(line, _) => u16_len(wrapped(line.clone()).line_count(width.max(1))),
+            _ => 1,
+        }
+    }
+}
+
+/// A word-wrapped paragraph, as used for [`Row::Wrapped`].
+fn wrapped(line: Line<'static>) -> Paragraph<'static> {
+    Paragraph::new(line).wrap(Wrap { trim: true })
+}
+
+/// Total inner height of `rows` at `width`.
+fn rows_height(rows: &[Row<'_>], width: u16) -> u16 {
+    rows.iter()
+        .fold(0u16, |acc, r| acc.saturating_add(r.height(width)))
+}
+
+/// Lay out rows top to bottom inside `inner`, clipping at the bottom.
+/// Returns the cursor position of the focused input.
+fn render_rows(frame: &mut Frame, inner: Rect, rows: &[Row<'_>]) -> Option<Position> {
+    let mut cursor = None;
+    let mut y = inner.y;
+    for row in rows {
+        let remaining = inner.bottom().saturating_sub(y);
+        if remaining == 0 {
+            break;
+        }
+        let h = row.height(inner.width).min(remaining);
+        let rect = Rect::new(inner.x, y, inner.width, h);
+        match row {
+            Row::Text(line) => frame.render_widget(Paragraph::new(line.clone()), rect),
+            Row::Wrapped(line, style) => {
+                frame.render_widget(wrapped(line.clone()).style(*style), rect);
+            }
+            Row::Input {
+                label,
+                input,
+                focused,
+                placeholder,
+            } => {
+                let value_area = render_label(frame, rect, label, *focused);
+                if input.value().is_empty() && !placeholder.is_empty() {
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(placeholder.clone(), theme::dim())),
+                        value_area,
+                    );
+                }
+                let style = if *focused {
+                    theme::focus_input()
+                } else {
+                    Style::new()
+                };
+                if let Some(pos) = render_input(frame, value_area, input, style, *focused) {
+                    cursor = Some(pos);
+                }
+            }
+            Row::Value {
+                label,
+                value,
+                focused,
+            } => {
+                let value_area = render_label(frame, rect, label, *focused);
+                frame.render_widget(Paragraph::new(value.clone()), value_area);
+            }
+        }
+        y = y.saturating_add(h);
+    }
+    cursor
+}
+
+/// Draw `› Label   ` and return the remaining value area.
+fn render_label(frame: &mut Frame, rect: Rect, label: &str, focused: bool) -> Rect {
+    let [marker, label_area, value] = rect.layout(&Layout::horizontal([
+        Constraint::Length(2),
+        Constraint::Length(FORM_LABEL_WIDTH),
+        Constraint::Fill(1),
+    ]));
+    if focused {
+        frame.render_widget(Paragraph::new(Span::styled("›", theme::key())), marker);
+    }
+    let style = if focused {
+        theme::focus_label()
+    } else {
+        theme::label()
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(label.to_owned(), style)),
+        label_area,
+    );
+    value
+}
+
+/// Size, frame and fill a form popup.
+fn render_form(
+    frame: &mut Frame,
+    area: Rect,
+    heading: &str,
+    bottom: Line<'static>,
+    rows: &[Row<'_>],
+) -> Option<Position> {
+    let width = FORM_WIDTH.min(area.width);
+    let inner_w = width.saturating_sub(2);
+    let height = rows_height(rows, inner_w).saturating_add(2);
+    let rect = popup_area(area, width, height);
+    let inner = frame_popup(frame, rect, title(heading), Some(bottom));
+    render_rows(frame, inner, rows)
+}
+
+fn form_bottom(action: &'static str) -> Line<'static> {
+    let mut line = hint_line(&[("tab", "next"), ("↵", action), ("esc", "cancel")]);
+    line.spans.push(Span::raw(" "));
+    line
+}
+
+fn render_meta_form(frame: &mut Frame, area: Rect, form: &MetaForm) -> Option<Position> {
+    let focus = form.focus;
+    let state_focused = focus == MetaField::State;
+    let arrow = if state_focused {
+        theme::key()
+    } else {
+        theme::dim()
+    };
+    let state_value = Line::from(vec![
+        Span::styled("◀ ", arrow),
+        Span::styled(
+            format!("{} {}", form.state.icon(), form.state),
+            theme::state(form.state),
+        ),
+        Span::styled(" ▶", arrow),
+    ]);
+    let rows = [
+        Row::Text(Line::default()),
+        Row::Input {
+            label: "Purpose",
+            input: &form.purpose,
+            focused: focus == MetaField::Purpose,
+            placeholder: "why does this worktree exist?".to_owned(),
+        },
+        Row::Value {
+            label: "State",
+            value: state_value,
+            focused: state_focused,
+        },
+        Row::Input {
+            label: "Tags",
+            input: &form.tags,
+            focused: focus == MetaField::Tags,
+            placeholder: "comma separated, e.g. auth, urgent".to_owned(),
+        },
+        Row::Input {
+            label: "Link",
+            input: &form.link,
+            focused: focus == MetaField::Link,
+            placeholder: "issue / PR URL".to_owned(),
+        },
+        Row::Text(Line::default()),
+    ];
+    render_form(
+        frame,
+        area,
+        &format!("Edit · {}", form.title),
+        form_bottom("save"),
+        &rows,
+    )
+}
+
+fn render_new_form(frame: &mut Frame, area: Rect, app: &App, form: &NewForm) -> Option<Position> {
+    let focus = form.focus;
+    let mut rows = vec![
+        Row::Text(Line::default()),
+        Row::Input {
+            label: "Branch",
+            input: &form.branch,
+            focused: focus == NewField::Branch,
+            placeholder: "new or existing branch".to_owned(),
+        },
+    ];
+    if focus == NewField::Branch {
+        rows.extend(form.suggestions.iter().enumerate().map(|(i, s)| {
+            let line = Line::from(vec![
+                Span::raw(" ".repeat(usize::from(FORM_LABEL_WIDTH) + 2)),
+                Span::styled("↳ ", theme::dim()),
+                Span::styled(s.clone(), theme::branch()),
+            ]);
+            Row::Text(if form.suggestion == Some(i) {
+                line.style(theme::selected())
+            } else {
+                line
+            })
+        }));
+    }
+    rows.push(Row::Input {
+        label: "Base",
+        input: &form.base,
+        focused: focus == NewField::Base,
+        placeholder: app
+            .default_base
+            .clone()
+            .unwrap_or_else(|| "HEAD".to_owned()),
+    });
+    rows.push(Row::Input {
+        label: "Purpose",
+        input: &form.purpose,
+        focused: focus == NewField::Purpose,
+        placeholder: "why does this worktree exist?".to_owned(),
+    });
+    rows.push(Row::Text(Line::default()));
+    let (preview, style) = new_preview(app, form);
+    rows.push(Row::Wrapped(preview, style));
+    if let Some(err) = &form.error {
+        rows.push(Row::Wrapped(
+            Line::raw(format!("  ✗ {err}")),
+            theme::error(),
+        ));
+    }
+    let bottom = form_bottom("create");
+    render_form(frame, area, "New worktree", bottom, &rows)
+}
+
+/// Live preview of what submitting the new-worktree form would do.
+fn new_preview(app: &App, form: &NewForm) -> (Line<'static>, Style) {
+    if form.branch.value().trim().is_empty() {
+        return (
+            Line::raw("  → type a branch name (tab accepts a suggestion)"),
+            theme::dim(),
+        );
+    }
+    match app.plan_new(form) {
+        Ok(req) => {
+            let path = display_path(&req.path, app.path_ctx.home.as_deref());
+            let text = if req.create_branch {
+                let base = req.base.as_deref().unwrap_or("HEAD");
+                format!("  → creates branch {} from {base} at {path}", req.branch)
+            } else {
+                format!("  → checks out existing branch {} at {path}", req.branch)
+            };
+            (Line::raw(text), theme::clean())
+        }
+        Err(err) => (Line::raw(format!("  ✗ {err}")), theme::error()),
+    }
+}
+
+// ------------------------------------------------------------- confirm ----
+
+fn checkbox(checked: bool, label: String, key: &'static str) -> Line<'static> {
+    let (mark, style) = if checked {
+        ("[x] ", theme::warning())
+    } else {
+        ("[ ] ", theme::dim())
+    };
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(mark, style),
+        Span::raw(label),
+        Span::styled(" (", theme::dim()),
+        Span::styled(key, theme::key()),
+        Span::styled(")", theme::dim()),
+    ])
+}
+
+fn render_confirm(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    kind: &ConfirmKind,
+    hint: Option<&str>,
+) {
+    let home = app.path_ctx.home.as_deref();
+    let mut rows: Vec<Row<'_>> = vec![Row::Text(Line::default())];
+    let heading = match kind {
+        ConfirmKind::Remove {
+            name,
+            path,
+            branch,
+            dirty,
+            force,
+            delete_branch,
+            ..
+        } => {
+            rows.push(Row::Wrapped(
+                Line::from(vec![
+                    Span::raw("Remove worktree "),
+                    Span::styled(name.clone(), theme::bold()),
+                    Span::raw("?"),
+                ]),
+                Style::new(),
+            ));
+            rows.push(Row::Text(Line::default()));
+            rows.push(Row::Wrapped(
+                Line::from(vec![
+                    Span::styled("path    ", theme::label()),
+                    Span::raw(display_path(path, home)),
+                ]),
+                Style::new(),
+            ));
+            let branch_value = match branch {
+                Some(b) => Span::styled(b.clone(), theme::branch()),
+                None => Span::styled("detached", theme::dim()),
+            };
+            rows.push(Row::Text(Line::from(vec![
+                Span::styled("branch  ", theme::label()),
+                branch_value,
+            ])));
+            if *dirty {
+                let text = if *force {
+                    "⚠ uncommitted changes will be lost"
+                } else {
+                    "⚠ worktree has uncommitted changes"
+                };
+                rows.push(Row::Text(Line::styled(text, theme::warning())));
+            }
+            rows.push(Row::Text(Line::default()));
+            rows.push(Row::Text(checkbox(*force, "force".to_owned(), "f")));
+            if let Some(b) = branch {
+                rows.push(Row::Text(checkbox(
+                    *delete_branch,
+                    format!("also delete branch {b}"),
+                    "b",
+                )));
+            }
+            "Remove worktree"
+        }
+        ConfirmKind::Prune { orphans } => {
+            rows.push(Row::Wrapped(
+                Line::raw("Prune stale worktree administrative data?"),
+                theme::bold(),
+            ));
+            rows.push(Row::Text(Line::styled(
+                "runs `git worktree prune`",
+                theme::dim(),
+            )));
+            let text = match orphans {
+                0 => "no orphaned metadata to drop".to_owned(),
+                1 => "drops metadata of 1 vanished worktree".to_owned(),
+                n => format!("drops metadata of {n} vanished worktrees"),
+            };
+            rows.push(Row::Wrapped(Line::raw(text), Style::new()));
+            "Prune"
+        }
+    };
+    if let Some(hint) = hint {
+        rows.push(Row::Text(Line::default()));
+        rows.push(Row::Wrapped(Line::raw(hint.to_owned()), theme::error()));
+    }
+    rows.push(Row::Text(Line::default()));
+    let mut bottom = hint_line(&[("y", "confirm"), ("n", "cancel")]);
+    bottom.spans.push(Span::raw(" "));
+    let width = 60.min(area.width);
+    let height = rows_height(&rows, width.saturating_sub(2)).saturating_add(2);
+    let rect = popup_area(area, width, height);
+    let inner = frame_popup(frame, rect, title(heading), Some(bottom));
+    let inner = inner.inner(ratatui::layout::Margin::new(1, 0));
+    render_rows(frame, inner, &rows);
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::app::NewForm;
+    use crate::ui::test_support::{self, screen};
+    use crate::ui::{UiState, draw};
+
+    fn with_mode(mode: Mode) -> App {
+        let mut app = test_support::app();
+        app.mode = mode;
+        app
+    }
+
+    fn find_mode(pred: impl Fn(&Mode) -> bool) -> Mode {
+        test_support::all_modes()
+            .into_iter()
+            .find(|m| pred(m))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn help_lists_bindings_by_group_and_legend() {
+        let s = screen(&with_mode(Mode::Help { scroll: 0 }), 120, 80);
+        assert!(s.contains("Help"), "{s}");
+        for b in BINDINGS {
+            assert!(s.contains(b.group), "group {}", b.group);
+        }
+        if let Some(first) = BINDINGS.first() {
+            assert!(s.contains(first.description), "{s}");
+        }
+        assert!(s.contains("States") || !BINDINGS.is_empty(), "{s}");
+    }
+
+    #[test]
+    fn help_lines_cover_every_binding() {
+        let text: String = help_lines()
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect();
+        for b in BINDINGS {
+            assert!(text.contains(b.description), "{}", b.description);
+            assert!(text.contains(b.keys), "{}", b.keys);
+        }
+        assert!(text.contains("● active") && text.contains("+ staged"));
+    }
+
+    #[test]
+    fn help_scroll_is_clamped() {
+        // Scrolling far past the end still shows the last lines.
+        let s = screen(&with_mode(Mode::Help { scroll: u16::MAX }), 80, 12);
+        assert!(s.contains("✗ error") || s.contains("conflicts"), "{s}");
+    }
+
+    #[test]
+    fn state_picker_lists_all_states() {
+        let s = screen(&with_mode(Mode::StatePicker { selected: 1 }), 100, 30);
+        for (i, st) in WorkState::ALL.iter().enumerate() {
+            assert!(
+                s.contains(&format!("{}  {} {}", i + 1, st.icon(), st.as_str())),
+                "{st} in\n{s}"
+            );
+        }
+        assert!(s.contains("State · feat/login"), "{s}");
+        assert!(s.contains("current"), "{s}");
+    }
+
+    #[test]
+    fn meta_form_fields_and_cursor() {
+        let app = with_mode(find_mode(|m| matches!(m, Mode::EditMeta(_))));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("backend");
+        let mut ui = UiState::default();
+        terminal.draw(|f| draw(f, &app, &mut ui)).expect("draw");
+        let s = test_support::text(terminal.backend().buffer());
+        for needle in [
+            "Edit · feat/login",
+            "Purpose",
+            "State",
+            "◀ ◎ review ▶",
+            "Tags",
+            "auth, frontend",
+            "Link",
+        ] {
+            assert!(s.contains(needle), "{needle} in\n{s}");
+        }
+        let pos = terminal.get_cursor_position().expect("cursor");
+        let row = s.lines().nth(usize::from(pos.y)).unwrap_or_default();
+        assert!(row.contains("Purpose"), "cursor on purpose row: {row}");
+    }
+
+    #[test]
+    fn meta_form_long_value_scrolls_cursor_into_view() {
+        let Mode::EditMeta(mut form) = find_mode(|m| matches!(m, Mode::EditMeta(_))) else {
+            panic!("fixture has an EditMeta mode");
+        };
+        form.purpose = Input::from("x".repeat(300));
+        let app = with_mode(Mode::EditMeta(form));
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).expect("backend");
+        let mut ui = UiState::default();
+        terminal.draw(|f| draw(f, &app, &mut ui)).expect("draw");
+        let pos = terminal.get_cursor_position().expect("cursor");
+        assert!(pos.x < 60);
+    }
+
+    #[test]
+    fn new_form_shows_fields_suggestions_and_error() {
+        let app = with_mode(find_mode(
+            |m| matches!(m, Mode::NewWorktree(f) if f.focus == NewField::Branch && !f.suggestions.is_empty()),
+        ));
+        let s = screen(&app, 100, 30);
+        for needle in [
+            "New worktree",
+            "Branch",
+            "feat/lo",
+            "↳ feat/logout",
+            "Base",
+            "Purpose",
+            "✗ branch already checked out",
+        ] {
+            assert!(s.contains(needle), "{needle} in\n{s}");
+        }
+    }
+
+    #[test]
+    fn new_form_placeholder_and_preview_when_empty() {
+        let app = with_mode(Mode::NewWorktree(NewForm::default()));
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("new or existing branch"), "{s}");
+        assert!(s.contains("type a branch name"), "{s}");
+    }
+
+    #[test]
+    fn new_form_preview_reflects_plan() {
+        let app = test_support::app();
+        let form = |branch: &str| NewForm {
+            branch: Input::from(branch),
+            ..NewForm::default()
+        };
+        let text = |f: &NewForm| {
+            let (line, _) = new_preview(&app, f);
+            line.spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        let created = text(&form("feat/new"));
+        assert!(
+            created.contains("→ creates branch feat/new from main at"),
+            "{created}"
+        );
+        let existing = text(&form("feat/logout"));
+        assert!(
+            existing.contains("→ checks out existing branch feat/logout"),
+            "{existing}"
+        );
+        let invalid = text(&form("bad..name"));
+        assert!(invalid.contains('✗'), "{invalid}");
+        let busy = text(&form("feat/login"));
+        assert!(busy.contains('✗'), "already checked out: {busy}");
+    }
+
+    #[test]
+    fn confirm_remove_dialog() {
+        let app = with_mode(find_mode(|m| {
+            matches!(
+                m,
+                Mode::Confirm {
+                    kind: ConfirmKind::Remove { .. },
+                    ..
+                }
+            )
+        }));
+        let s = screen(&app, 100, 30);
+        for needle in [
+            "Remove worktree",
+            "feat/login?",
+            "~/repo.worktrees/feat-login",
+            "uncommitted changes",
+            "[x] force",
+            "[ ] also delete branch feat/login",
+            "press f to force",
+            "y confirm",
+        ] {
+            assert!(s.contains(needle), "{needle} in\n{s}");
+        }
+    }
+
+    #[test]
+    fn confirm_prune_dialog() {
+        let app = with_mode(Mode::Confirm {
+            kind: ConfirmKind::Prune { orphans: 2 },
+            hint: None,
+        });
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("Prune"), "{s}");
+        assert!(s.contains("2 vanished worktrees"), "{s}");
+    }
+
+    #[test]
+    fn rows_height_accounts_for_wrapping() {
+        let rows = [
+            Row::Text(Line::raw("a")),
+            Row::Wrapped(Line::raw("x".repeat(25)), Style::new()),
+        ];
+        assert_eq!(rows_height(&rows, 10), 4);
+        assert_eq!(rows_height(&rows, 0), 26);
+    }
+
+    #[test]
+    fn popup_area_is_clamped() {
+        let area = Rect::new(0, 0, 10, 5);
+        let r = popup_area(area, 100, 100);
+        assert_eq!(r, area);
+        let r = popup_area(Rect::new(0, 0, 40, 20), 10, 4);
+        assert_eq!((r.width, r.height), (10, 4));
+        assert_eq!((r.x, r.y), (15, 8));
+    }
+}

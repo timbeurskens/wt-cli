@@ -1,0 +1,457 @@
+//! Background execution of git-bound [`Effect`]s.
+//!
+//! Each job runs on the rayon thread pool and reports back with one or more
+//! [`Msg`]s over a [`std::sync::mpsc::Sender`]. The job functions themselves
+//! are plain blocking functions returning a [`Msg`], so they can be tested
+//! (and reused) without threads.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+
+use crate::app::{Effect, Msg};
+use crate::git::{NewWorktree, Repo};
+use crate::meta::WorktreeMeta;
+use crate::model::{GitSnapshot, WorktreeKey};
+use crate::workspace;
+
+/// Dispatches background effects onto the rayon pool.
+#[derive(Debug, Clone)]
+pub struct Worker {
+    repo: Arc<Repo>,
+    recent_commits: usize,
+    tx: Sender<Msg>,
+}
+
+impl Worker {
+    /// A worker for `repo` that loads `recent_commits` commits per snapshot
+    /// and reports results on `tx`.
+    pub fn new(repo: Repo, recent_commits: usize, tx: Sender<Msg>) -> Self {
+        Self {
+            repo: Arc::new(repo),
+            recent_commits,
+            tx,
+        }
+    }
+
+    /// True for effects this worker executes; the others (UI/terminal bound)
+    /// must be handled by the runtime on the main thread.
+    pub fn handles(effect: &Effect) -> bool {
+        matches!(
+            effect,
+            Effect::ListWorktrees
+                | Effect::LoadSnapshots(_)
+                | Effect::LoadBranches
+                | Effect::Create { .. }
+                | Effect::Remove { .. }
+                | Effect::Prune
+                | Effect::SetLock { .. }
+        )
+    }
+
+    /// Run `effect` in the background. Returns the effect back unchanged if
+    /// it is not a background job (see [`Worker::handles`]).
+    pub fn spawn(&self, effect: Effect) -> Option<Effect> {
+        match effect {
+            Effect::LoadSnapshots(targets) => {
+                // One job per worktree so a slow status never delays the others.
+                for (key, path) in targets {
+                    let n = self.recent_commits;
+                    self.spawn_job(move |repo| load_snapshot(repo, key, path, n));
+                }
+            }
+            Effect::ListWorktrees => self.spawn_job(list_worktrees),
+            Effect::LoadBranches => self.spawn_job(load_branches),
+            Effect::Create { req, meta } => self.spawn_job(move |repo| create(repo, &req, meta)),
+            Effect::Remove {
+                key,
+                name,
+                path,
+                force,
+                delete_branch,
+            } => self.spawn_job(move |repo| {
+                remove(repo, key, name, &path, force, delete_branch.as_deref())
+            }),
+            Effect::Prune => self.spawn_job(prune),
+            Effect::SetLock { path, lock } => {
+                self.spawn_job(move |repo| set_lock(repo, &path, lock.as_deref()));
+            }
+            other => return Some(other),
+        }
+        None
+    }
+
+    fn spawn_job<F>(&self, job: F)
+    where
+        F: FnOnce(&Repo) -> Msg + Send + 'static,
+    {
+        let repo = Arc::clone(&self.repo);
+        let tx = self.tx.clone();
+        rayon::spawn(move || {
+            // The receiver is gone only when the UI is shutting down, in
+            // which case the result is irrelevant.
+            let _ = tx.send(job(&repo));
+        });
+    }
+}
+
+fn err_string(e: &impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// `Effect::ListWorktrees` → `Msg::Worktrees`.
+pub fn list_worktrees(repo: &Repo) -> Msg {
+    Msg::Worktrees(repo.list_worktrees().map_err(|e| err_string(&e)))
+}
+
+/// Status + recent commits of one worktree → `Msg::Snapshot` (path echoed).
+pub fn load_snapshot(repo: &Repo, key: WorktreeKey, path: PathBuf, commits: usize) -> Msg {
+    let result = snapshot(repo, &path, commits).map_err(|e| err_string(&e));
+    Msg::Snapshot { key, path, result }
+}
+
+fn snapshot(repo: &Repo, path: &Path, commits: usize) -> crate::Result<GitSnapshot> {
+    let status = repo.status(path)?;
+    let commits = repo.recent_commits(path, commits)?;
+    Ok(GitSnapshot { status, commits })
+}
+
+/// `Effect::LoadBranches` → `Msg::Branches`.
+pub fn load_branches(repo: &Repo) -> Msg {
+    Msg::Branches(repo.local_branches().map_err(|e| err_string(&e)))
+}
+
+/// Create the worktree, then find its key by re-listing → `Msg::Created`.
+pub fn create(repo: &Repo, req: &NewWorktree, meta: WorktreeMeta) -> Msg {
+    let result = create_and_locate(repo, req).map_err(|e| err_string(&e));
+    Msg::Created {
+        result,
+        meta,
+        branch: req.branch.clone(),
+    }
+}
+
+/// Add the worktree described by `req` and return its key and the path as
+/// reported by git. Shared with the CLI.
+pub fn create_and_locate(repo: &Repo, req: &NewWorktree) -> crate::Result<(WorktreeKey, PathBuf)> {
+    repo.add_worktree(req)?;
+    let listed = repo.list_worktrees()?;
+    workspace::key_for_path(&listed, &req.path)
+        .map(|w| (w.key.clone(), w.path.clone()))
+        .ok_or_else(|| {
+            crate::Error::Invalid(format!(
+                "worktree created at {} but git does not list it",
+                req.path.display()
+            ))
+        })
+}
+
+/// Remove the worktree and optionally its branch → `Msg::Removed`.
+pub fn remove(
+    repo: &Repo,
+    key: WorktreeKey,
+    name: String,
+    path: &Path,
+    force: bool,
+    delete_branch: Option<&str>,
+) -> Msg {
+    let result = remove_worktree_and_branch(repo, path, force, delete_branch);
+    Msg::Removed { key, name, result }
+}
+
+/// Remove a worktree, then delete `branch` (same `force`). If the worktree
+/// was removed but the branch could not be deleted, the error says so.
+pub fn remove_worktree_and_branch(
+    repo: &Repo,
+    path: &Path,
+    force: bool,
+    branch: Option<&str>,
+) -> Result<(), String> {
+    repo.remove_worktree(path, force)
+        .map_err(|e| err_string(&e))?;
+    if let Some(branch) = branch {
+        repo.delete_branch(branch, force)
+            .map_err(|e| format!("worktree removed, but deleting branch '{branch}' failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// `git worktree prune` → `Msg::OpResult { label: "prune", refresh: true }`.
+pub fn prune(repo: &Repo) -> Msg {
+    Msg::OpResult {
+        label: "prune".into(),
+        result: repo.prune().map_err(|e| err_string(&e)),
+        refresh: true,
+    }
+}
+
+/// Lock (`Some(reason)`) or unlock (`None`) → `Msg::OpResult { refresh: true }`.
+pub fn set_lock(repo: &Repo, path: &Path, lock: Option<&str>) -> Msg {
+    let (label, result) = match lock {
+        Some(reason) => {
+            let reason = Some(reason).filter(|r| !r.trim().is_empty());
+            ("lock", repo.lock(path, reason))
+        }
+        None => ("unlock", repo.unlock(path)),
+    };
+    Msg::OpResult {
+        label: label.into(),
+        result: result.map_err(|e| err_string(&e)),
+        refresh: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A repo with one commit; returns (tempdir guard, canonical repo root).
+    fn repo() -> (tempfile::TempDir, PathBuf, Repo) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        let repo = Repo::discover(&root).unwrap();
+        (tmp, root, repo)
+    }
+
+    fn new_req(root: &Path, branch: &str) -> NewWorktree {
+        NewWorktree {
+            path: root
+                .parent()
+                .unwrap()
+                .join("wts")
+                .join(branch.replace('/', "-")),
+            branch: branch.into(),
+            create_branch: true,
+            base: None,
+        }
+    }
+
+    #[test]
+    fn handles_partition() {
+        assert!(Worker::handles(&Effect::Prune));
+        assert!(Worker::handles(&Effect::LoadBranches));
+        assert!(!Worker::handles(&Effect::OpenUrl("x".into())));
+        assert!(!Worker::handles(&Effect::CopyToClipboard("x".into())));
+    }
+
+    #[test]
+    fn list_and_snapshot() {
+        let (_tmp, root, repo) = repo();
+        let Msg::Worktrees(Ok(list)) = list_worktrees(&repo) else {
+            panic!("list failed")
+        };
+        assert_eq!(list.len(), 1);
+        std::fs::write(root.join("new.txt"), "x").unwrap();
+        let msg = load_snapshot(&repo, WorktreeKey::Main, root.clone(), 5);
+        let Msg::Snapshot {
+            key,
+            path,
+            result: Ok(snap),
+        } = msg
+        else {
+            panic!("{msg:?}")
+        };
+        assert_eq!(key, WorktreeKey::Main);
+        assert_eq!(path, root);
+        assert_eq!(snap.status.untracked, 1);
+        assert_eq!(snap.commits.len(), 1);
+        assert_eq!(snap.commits[0].subject, "init");
+    }
+
+    #[test]
+    fn snapshot_error_is_reported() {
+        let (tmp, _root, repo) = repo();
+        let missing = tmp.path().join("missing");
+        let msg = load_snapshot(&repo, WorktreeKey::Linked("x".into()), missing, 5);
+        assert!(
+            matches!(msg, Msg::Snapshot { result: Err(_), .. }),
+            "{msg:?}"
+        );
+    }
+
+    #[test]
+    fn branches() {
+        let (_tmp, _root, repo) = repo();
+        assert_eq!(load_branches(&repo), Msg::Branches(Ok(vec!["main".into()])));
+    }
+
+    #[test]
+    fn create_then_remove_with_branch() {
+        let (_tmp, root, repo) = repo();
+        let req = new_req(&root, "feat/x");
+        let meta = WorktreeMeta {
+            purpose: "p".into(),
+            ..WorktreeMeta::default()
+        };
+        let msg = create(&repo, &req, meta.clone());
+        let Msg::Created {
+            result: Ok((key, path)),
+            meta: m,
+            branch,
+        } = msg
+        else {
+            panic!("{msg:?}")
+        };
+        assert_eq!(m, meta);
+        assert_eq!(branch, "feat/x");
+        assert!(matches!(key, WorktreeKey::Linked(_)));
+        assert!(workspace::same_path(&path, &req.path));
+
+        let msg = remove(
+            &repo,
+            key.clone(),
+            "feat/x".into(),
+            &path,
+            false,
+            Some("feat/x"),
+        );
+        assert_eq!(
+            msg,
+            Msg::Removed {
+                key,
+                name: "feat/x".into(),
+                result: Ok(())
+            }
+        );
+        assert!(!path.exists());
+        assert!(!repo.branch_exists("feat/x").unwrap());
+    }
+
+    #[test]
+    fn create_failure_reports_error() {
+        let (_tmp, root, repo) = repo();
+        let mut req = new_req(&root, "main");
+        req.create_branch = true; // branch already exists → git fails
+        let msg = create(&repo, &req, WorktreeMeta::default());
+        assert!(
+            matches!(msg, Msg::Created { result: Err(_), .. }),
+            "{msg:?}"
+        );
+    }
+
+    #[test]
+    fn remove_reports_branch_failure() {
+        let (_tmp, root, repo) = repo();
+        let req = new_req(&root, "feat/y");
+        let Msg::Created {
+            result: Ok((key, path)),
+            ..
+        } = create(&repo, &req, WorktreeMeta::default())
+        else {
+            panic!("create failed")
+        };
+        let msg = remove(&repo, key, "n".into(), &path, false, Some("does-not-exist"));
+        let Msg::Removed { result: Err(e), .. } = msg else {
+            panic!("{msg:?}")
+        };
+        assert!(e.contains("worktree removed"), "{e}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn lock_unlock_and_prune() {
+        let (_tmp, root, repo) = repo();
+        let req = new_req(&root, "feat/z");
+        let Msg::Created {
+            result: Ok((_, path)),
+            ..
+        } = create(&repo, &req, WorktreeMeta::default())
+        else {
+            panic!("create failed")
+        };
+        let msg = set_lock(&repo, &path, Some("busy"));
+        assert_eq!(
+            msg,
+            Msg::OpResult {
+                label: "lock".into(),
+                result: Ok(()),
+                refresh: true
+            }
+        );
+        let listed = repo.list_worktrees().unwrap();
+        let w = workspace::key_for_path(&listed, &path).unwrap();
+        assert_eq!(w.locked.as_deref(), Some("busy"));
+        let msg = set_lock(&repo, &path, None);
+        assert_eq!(
+            msg,
+            Msg::OpResult {
+                label: "unlock".into(),
+                result: Ok(()),
+                refresh: true
+            }
+        );
+
+        std::fs::remove_dir_all(&path).unwrap();
+        assert_eq!(
+            prune(&repo),
+            Msg::OpResult {
+                label: "prune".into(),
+                result: Ok(()),
+                refresh: true
+            }
+        );
+        assert_eq!(repo.list_worktrees().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn spawn_sends_messages() {
+        let (_tmp, root, repo) = repo();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::new(repo, 3, tx);
+        assert_eq!(
+            worker.spawn(Effect::OpenUrl("u".into())),
+            Some(Effect::OpenUrl("u".into()))
+        );
+        assert_eq!(
+            worker.spawn(Effect::LoadSnapshots(vec![(
+                WorktreeKey::Main,
+                root.clone()
+            )])),
+            None
+        );
+        assert_eq!(worker.spawn(Effect::ListWorktrees), None);
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            got.push(rx.recv_timeout(Duration::from_secs(30)).unwrap());
+        }
+        assert!(got.iter().any(|m| matches!(m, Msg::Worktrees(Ok(_)))));
+        assert!(
+            got.iter()
+                .any(|m| matches!(m, Msg::Snapshot { result: Ok(_), .. }))
+        );
+    }
+}

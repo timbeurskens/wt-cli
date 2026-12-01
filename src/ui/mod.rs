@@ -1,0 +1,927 @@
+//! Rendering. Pure functions of `&App` (plus scroll state in [`UiState`]).
+//!
+//! Layout (top → bottom):
+//! - header: repo name, per-state counts as coloured chips, sort, filter
+//! - body: worktree list (left, ~55%) | detail pane (right); stacked
+//!   vertically when the terminal is narrower than 100 columns
+//! - footer: toast / busy spinner or context-sensitive key hints
+//! - overlays: help, state picker, meta form, new-worktree form, confirm
+
+mod detail;
+mod list;
+mod popup;
+mod theme;
+
+use std::borrow::Cow;
+use std::path::Path;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{ListState, Paragraph};
+use unicode_truncate::UnicodeTruncateStr;
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::{App, Input, Mode};
+use crate::meta::WorkState;
+use crate::model::{GitSnapshot, Load};
+
+/// Minimum terminal width for the side-by-side (list | detail) layout.
+const WIDE_LAYOUT_MIN_WIDTH: u16 = 100;
+/// Below this body height the stacked layout shows only the list.
+const STACKED_DETAIL_MIN_HEIGHT: u16 = 10;
+/// Widest the filter field in the header grows while editing.
+const FILTER_MAX_WIDTH: u16 = 32;
+
+/// View state that ratatui needs to persist between frames.
+#[derive(Debug, Default)]
+pub struct UiState {
+    /// Scroll offset/selection for the worktree list.
+    pub list: ListState,
+}
+
+/// Draw the whole UI. Must not panic for any terminal size (including 0×0
+/// and very small sizes) or any `App` state. When a text input has focus,
+/// place the terminal cursor with `frame.set_cursor_position`.
+pub fn draw(frame: &mut Frame, app: &App, ui: &mut UiState) {
+    let area = frame.area();
+    list::sync_selection(app, ui);
+    if area.is_empty() {
+        return;
+    }
+
+    let (header, body, footer) = if area.height >= 3 {
+        let [h, b, f] = area.layout(&Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ]));
+        (Some(h), b, Some(f))
+    } else {
+        (None, area, None)
+    };
+
+    let mut cursor = header.and_then(|h| render_header(frame, h, app));
+    render_body(frame, body, app, ui);
+    if let Some(f) = footer {
+        render_footer(frame, f, app);
+    }
+    if let Some(pos) = popup::render(frame, area, app) {
+        cursor = Some(pos);
+    }
+    if let Some(pos) = cursor.filter(|p| area.contains(*p)) {
+        frame.set_cursor_position(pos);
+    }
+}
+
+/// List and detail panes, side by side or stacked depending on width.
+fn render_body(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState) {
+    let list_focused = matches!(app.mode, Mode::Normal | Mode::Filter);
+    if area.width >= WIDE_LAYOUT_MIN_WIDTH {
+        let [left, right] = area.layout(&Layout::horizontal([
+            Constraint::Percentage(55),
+            Constraint::Fill(1),
+        ]));
+        list::render(frame, left, app, ui, list_focused);
+        detail::render(frame, right, app);
+    } else if area.height >= STACKED_DETAIL_MIN_HEIGHT {
+        // Size the list to its rows (plus borders), but never more than half.
+        let rows = u16::try_from(app.view.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(2);
+        let list_h = rows.clamp(5, area.height / 2);
+        let [top, bottom] = area.layout(&Layout::vertical([
+            Constraint::Length(list_h),
+            Constraint::Fill(1),
+        ]));
+        list::render(frame, top, app, ui, list_focused);
+        detail::render(frame, bottom, app);
+    } else {
+        list::render(frame, area, app, ui, list_focused);
+    }
+}
+
+/// `wt · repo  ● 3  ◎ 1 …            /filter  sort:smart  ⠋`
+fn render_header(frame: &mut Frame, area: Rect, app: &App) -> Option<Position> {
+    let filtering = matches!(app.mode, Mode::Filter);
+    let filter_value = app.filter.value();
+    let show_filter = filtering || !filter_value.is_empty();
+
+    let status = header_status(app);
+    let status_w = status.width() as u16;
+    let filter_w = if show_filter {
+        let wanted = filter_value.width().saturating_add(3);
+        let wanted = if filtering { wanted.max(16) } else { wanted };
+        (wanted as u16).min(FILTER_MAX_WIDTH).min(area.width / 2)
+    } else {
+        0
+    };
+
+    let [left, filter_area, status_area] = area.layout(&Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(filter_w),
+        Constraint::Length(status_w),
+    ]));
+
+    frame.render_widget(Paragraph::new(header_title(app)), left);
+    frame.render_widget(Paragraph::new(status).right_aligned(), status_area);
+
+    if !show_filter || filter_area.width < 3 {
+        return None;
+    }
+    let [slash, input_area] = filter_area.layout(&Layout::horizontal([
+        Constraint::Length(2),
+        Constraint::Fill(1),
+    ]));
+    let slash_style = if filtering {
+        theme::key()
+    } else {
+        theme::dim()
+    };
+    frame.render_widget(Paragraph::new(Span::styled("/", slash_style)), slash);
+    let style = if filtering {
+        theme::bold()
+    } else {
+        theme::matched()
+    };
+    render_input(frame, input_area, &app.filter, style, filtering)
+}
+
+/// Left part of the header: app name, repo and per-state count chips.
+fn header_title(app: &App) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled(" wt", theme::title()),
+        Span::styled(" · ", theme::dim()),
+        Span::styled(app.repo_name.clone(), theme::bold()),
+    ];
+    let counts = app.state_counts();
+    for (state, count) in WorkState::ALL.iter().zip(counts) {
+        if count == 0 {
+            continue;
+        }
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            format!("{} {count}", state.icon()),
+            theme::state(*state),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// Right part of the header: sort, hide-done indicator, loading spinner.
+fn header_status(app: &App) -> Line<'static> {
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled("sort:", theme::dim()),
+        Span::raw(app.sort.label()),
+    ];
+    if app.hide_done {
+        spans.push(Span::styled(
+            format!("  {} hidden", WorkState::Done.icon()),
+            theme::dim(),
+        ));
+    }
+    if app.loading {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(theme::spinner(app.tick), theme::key()));
+    }
+    spans.push(Span::raw(" "));
+    Line::from(spans)
+}
+
+/// Busy spinner, toast, or key hints for the current mode.
+fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let line = if let Some(label) = &app.busy {
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(theme::spinner(app.tick), theme::key()),
+            Span::raw(" "),
+            Span::styled(label.clone(), theme::bold()),
+        ])
+    } else if let Some(toast) = app.toast.as_ref().filter(|t| app.tick < t.until_tick) {
+        let style = theme::toast(toast.level);
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(theme::toast_icon(toast.level), style),
+            Span::raw(" "),
+            Span::styled(toast.text.clone(), style),
+        ])
+    } else {
+        hint_line(&fitting_hints(
+            mode_hints(&app.mode),
+            usize::from(area.width),
+        ))
+    };
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+/// Short key hints for each mode, as `(key, description)` pairs.
+fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
+    match mode {
+        Mode::Normal => &[
+            ("n", "new"),
+            ("e", "edit"),
+            ("s", "state"),
+            ("N", "notes"),
+            ("p", "pin"),
+            ("d", "remove"),
+            ("↵", "cd"),
+            ("/", "filter"),
+            ("q", "quit"),
+            // Last: `fitting_hints` always keeps it.
+            ("?", "help"),
+        ],
+        Mode::Filter => &[
+            ("type", "to filter"),
+            ("↑↓", "move"),
+            ("↵", "keep"),
+            ("esc", "clear"),
+        ],
+        Mode::Help { .. } => &[("j/k", "scroll"), ("any key", "close")],
+        Mode::StatePicker { .. } => &[
+            ("j/k", "move"),
+            ("1-6", "pick"),
+            ("↵", "apply"),
+            ("esc", "cancel"),
+        ],
+        Mode::EditMeta(_) => &[
+            ("tab", "next"),
+            ("⇧tab", "prev"),
+            ("←/→", "state"),
+            ("↵", "save"),
+            ("esc", "cancel"),
+        ],
+        Mode::NewWorktree(_) => &[
+            ("tab", "next/accept"),
+            ("^n/^p", "suggestions"),
+            ("↵", "create"),
+            ("esc", "cancel"),
+        ],
+        Mode::Confirm { .. } => &[
+            ("y", "confirm"),
+            ("n", "cancel"),
+            ("f", "force"),
+            ("b", "branch"),
+        ],
+    }
+}
+
+/// Display width of one hint as rendered by [`hint_line`], with its separator.
+fn hint_width((key, desc): &(&str, &str)) -> usize {
+    2 + key.width() + 1 + desc.width()
+}
+
+/// The hints that fit completely in `width` columns. A hint is never cut in
+/// half; when some must go, the last one (the help hint) is kept and the
+/// ones before it are dropped from the end.
+fn fitting_hints<'a>(hints: &'a [(&'a str, &'a str)], width: usize) -> Vec<(&'a str, &'a str)> {
+    let total: usize = hints.iter().map(hint_width).sum();
+    let Some((last, rest)) = hints.split_last() else {
+        return Vec::new();
+    };
+    if total <= width {
+        return hints.to_vec();
+    }
+    let mut budget = width.saturating_sub(hint_width(last));
+    let mut out: Vec<(&str, &str)> = rest
+        .iter()
+        .take_while(|h| {
+            let w = hint_width(h);
+            let fits = w <= budget;
+            budget = budget.saturating_sub(w);
+            fits
+        })
+        .copied()
+        .collect();
+    out.push(*last);
+    out
+}
+
+/// Render `key desc  key desc …` as a styled line.
+fn hint_line(hints: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    for (i, (key, desc)) in hints.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled((*key).to_owned(), theme::key()));
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled((*desc).to_owned(), theme::dim()));
+    }
+    Line::from(spans)
+}
+
+/// Render a single-line text input with horizontal scrolling (tui-input's
+/// `visual_scroll`). Returns the cursor position when `focused`.
+fn render_input(
+    frame: &mut Frame,
+    area: Rect,
+    input: &Input,
+    style: ratatui::style::Style,
+    focused: bool,
+) -> Option<Position> {
+    if area.is_empty() {
+        return None;
+    }
+    // Keep one column free so the cursor fits after the last character.
+    let text_width = usize::from(area.width.saturating_sub(1)).max(1);
+    let scroll = input.visual_scroll(text_width);
+    let scroll_u16 = u16::try_from(scroll).unwrap_or(u16::MAX);
+    frame.render_widget(
+        Paragraph::new(Span::styled(input.value().to_owned(), style)).scroll((0, scroll_u16)),
+        area,
+    );
+    if !focused {
+        return None;
+    }
+    let offset = input.visual_cursor().saturating_sub(scroll);
+    let offset = u16::try_from(offset)
+        .unwrap_or(u16::MAX)
+        .min(area.width.saturating_sub(1));
+    Some(Position::new(area.x.saturating_add(offset), area.y))
+}
+
+/// Truncate `s` to at most `width` display columns, ending with `…` when cut.
+fn truncate(s: &str, width: usize) -> Cow<'_, str> {
+    if s.width() <= width {
+        return Cow::Borrowed(s);
+    }
+    if width == 0 {
+        return Cow::Borrowed("");
+    }
+    let (head, _) = s.unicode_truncate(width - 1);
+    Cow::Owned(format!("{head}…"))
+}
+
+/// Truncate `s` from the start (`…tail`) to at most `width` columns; used
+/// for paths where the end is the most informative part.
+fn truncate_start(s: &str, width: usize) -> Cow<'_, str> {
+    if s.width() <= width {
+        return Cow::Borrowed(s);
+    }
+    if width == 0 {
+        return Cow::Borrowed("");
+    }
+    let (tail, _) = s.unicode_truncate_start(width - 1);
+    Cow::Owned(format!("…{tail}"))
+}
+
+/// Display a path, abbreviating the home directory to `~`.
+pub(crate) fn display_path(path: &Path, home: Option<&Path>) -> String {
+    if let Some(rest) = home.and_then(|h| path.strip_prefix(h).ok()) {
+        if rest.as_os_str().is_empty() {
+            return "~".to_owned();
+        }
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
+}
+
+/// Compact git badges: `+3 ~2 ?1 !1 ↑1 ↓2`, `✓` when clean, `⋯` while
+/// loading, `✗` when the snapshot failed.
+fn git_badges(snapshot: &Load<GitSnapshot>) -> Vec<Span<'static>> {
+    let snap = match snapshot {
+        Load::Pending => return vec![Span::styled("⋯", theme::dim())],
+        Load::Failed(_) => return vec![Span::styled("✗", theme::error())],
+        Load::Ready(s) => s,
+    };
+    let st = &snap.status;
+    let mut spans = Vec::new();
+    let mut push = |text: String, style| {
+        if !spans.is_empty() {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(text, style));
+    };
+    for (n, sigil, style) in [
+        (st.staged, '+', theme::staged()),
+        (st.modified, '~', theme::modified()),
+        (st.untracked, '?', theme::untracked()),
+        (st.conflicted, '!', theme::error()),
+    ] {
+        if n > 0 {
+            push(format!("{sigil}{n}"), style);
+        }
+    }
+    if st.is_clean() {
+        push("✓".to_owned(), theme::clean());
+    }
+    if let Some(n) = st.ahead.filter(|n| *n > 0) {
+        push(format!("↑{n}"), theme::ahead());
+    }
+    if let Some(n) = st.behind.filter(|n| *n > 0) {
+        push(format!("↓{n}"), theme::behind());
+    }
+    spans
+}
+
+/// Total display width of `spans`.
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    //! Synthetic `App` fixtures and rendering helpers shared by UI tests.
+
+    use std::path::PathBuf;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    use super::{UiState, draw};
+    use crate::app::{
+        App, AppInit, ConfirmKind, Input, MetaField, MetaForm, Mode, NewField, NewForm, SortKey,
+    };
+    use crate::config::{Config, PathContext};
+    use crate::git::{CommitInfo, FileChange, StatusSummary, WorktreeInfo};
+    use crate::meta::{MetaFile, WorkState, WorktreeMeta};
+    use crate::model::{GitSnapshot, Load, Worktree, WorktreeKey};
+
+    pub const NOW: i64 = 1_750_000_000;
+
+    fn info(key: WorktreeKey, path: &str, branch: Option<&str>) -> WorktreeInfo {
+        WorktreeInfo {
+            is_main: key == WorktreeKey::Main,
+            key,
+            path: PathBuf::from(path),
+            head: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+            branch: branch.map(str::to_owned),
+            is_bare: false,
+            is_detached: branch.is_none(),
+            locked: None,
+            prunable: None,
+        }
+    }
+
+    fn snapshot() -> GitSnapshot {
+        GitSnapshot {
+            status: StatusSummary {
+                staged: 1,
+                modified: 2,
+                untracked: 1,
+                conflicted: 0,
+                upstream: Some("origin/feat/login".to_owned()),
+                ahead: Some(3),
+                behind: Some(1),
+                files: vec![
+                    FileChange {
+                        path: "src/a.rs".into(),
+                        orig_path: None,
+                        index: 'M',
+                        worktree: '.',
+                    },
+                    FileChange {
+                        path: "src/b.rs".into(),
+                        orig_path: None,
+                        index: '.',
+                        worktree: 'M',
+                    },
+                    FileChange {
+                        path: "src/new.rs".into(),
+                        orig_path: Some("src/old.rs".into()),
+                        index: 'R',
+                        worktree: 'M',
+                    },
+                    FileChange {
+                        path: "notes.txt".into(),
+                        orig_path: None,
+                        index: '?',
+                        worktree: '?',
+                    },
+                ],
+            },
+            commits: vec![
+                CommitInfo {
+                    sha: "abc1234".into(),
+                    subject: "Add login form".into(),
+                    author: "t".into(),
+                    timestamp: NOW - 3 * 3600,
+                },
+                CommitInfo {
+                    sha: "def5678".into(),
+                    subject: "Scaffold auth module".into(),
+                    author: "t".into(),
+                    timestamp: NOW - 2 * 86_400,
+                },
+            ],
+        }
+    }
+
+    /// An app with five worktrees covering ready/pending/failed snapshots,
+    /// detached, locked, prunable and bare entries.
+    pub fn app() -> App {
+        let main = Worktree {
+            info: info(WorktreeKey::Main, "/home/u/repo", Some("main")),
+            snapshot: Load::Ready(GitSnapshot::default()),
+        };
+        let login = Worktree {
+            info: info(
+                WorktreeKey::Linked("login".into()),
+                "/home/u/repo.worktrees/feat-login",
+                Some("feat/login"),
+            ),
+            snapshot: Load::Ready(snapshot()),
+        };
+        let mut locked_info = info(
+            WorktreeKey::Linked("spike".into()),
+            "/home/u/repo.worktrees/spike",
+            None,
+        );
+        locked_info.locked = Some("on usb drive".into());
+        let spike = Worktree {
+            info: locked_info,
+            snapshot: Load::Pending,
+        };
+        let mut gone_info = info(
+            WorktreeKey::Linked("gone".into()),
+            "/tmp/gone",
+            Some("old/thing"),
+        );
+        gone_info.prunable = Some("gitdir file points to non-existent location".into());
+        let gone = Worktree {
+            info: gone_info,
+            snapshot: Load::Failed("no such directory".into()),
+        };
+        let done = Worktree {
+            info: info(
+                WorktreeKey::Linked("docs".into()),
+                "/home/u/repo.worktrees/docs",
+                Some("docs/readme"),
+            ),
+            snapshot: Load::Ready(GitSnapshot::default()),
+        };
+
+        let mut meta = MetaFile {
+            main: Some(WorktreeMeta {
+                purpose: "Integration branch".into(),
+                ..WorktreeMeta::default()
+            }),
+            ..MetaFile::default()
+        };
+        meta.worktrees.insert(
+            "login".into(),
+            WorktreeMeta {
+                purpose: "Implement the OAuth login flow with refresh tokens and remember-me"
+                    .into(),
+                state: WorkState::Review,
+                tags: vec!["auth".into(), "frontend".into()],
+                notes: "Waiting on API review.\nSecond line of notes.".into(),
+                link: Some("https://example.com/pr/42".into()),
+                pinned: true,
+                created_at: Some(NOW - 30 * 86_400),
+                updated_at: Some(NOW - 86_400),
+            },
+        );
+        meta.worktrees.insert(
+            "spike".into(),
+            WorktreeMeta {
+                purpose: "Try a new parser".into(),
+                state: WorkState::Blocked,
+                ..WorktreeMeta::default()
+            },
+        );
+        meta.worktrees.insert(
+            "docs".into(),
+            WorktreeMeta {
+                state: WorkState::Done,
+                ..WorktreeMeta::default()
+            },
+        );
+
+        // `App` has private fields, so build it through `App::new` and then
+        // overwrite the public state the UI reads.
+        let mut app = App::new(AppInit {
+            repo_name: "repo".into(),
+            path_ctx: PathContext {
+                repo_name: "repo".into(),
+                repo_root: PathBuf::from("/home/u/repo"),
+                home: Some(PathBuf::from("/home/u")),
+            },
+            config: Config::default(),
+            default_base: Some("main".into()),
+            meta,
+            now: NOW,
+        });
+        app.worktrees = vec![main, login, spike, gone, done];
+        app.branches = vec![
+            "main".into(),
+            "feat/login".into(),
+            "feat/logout".into(),
+            "old/thing".into(),
+        ];
+        app.view = vec![1, 0, 2, 3, 4];
+        app.selected = 0;
+        app.filter = Input::default();
+        app.sort = SortKey::Smart;
+        app.hide_done = false;
+        app.mode = Mode::Normal;
+        app.toast = None;
+        app.loading = false;
+        app.busy = None;
+        app.now = NOW;
+        app.tick = 3;
+        app
+    }
+
+    /// One app per mode (plus a few interesting variants).
+    pub fn all_modes() -> Vec<Mode> {
+        let meta_form = MetaForm {
+            key: WorktreeKey::Linked("login".into()),
+            title: "feat/login".into(),
+            purpose: Input::from("Implement the OAuth login flow"),
+            state: WorkState::Review,
+            tags: Input::from("auth, frontend"),
+            link: Input::from("https://example.com/pr/42"),
+            focus: MetaField::Purpose,
+        };
+        let new_form = NewForm {
+            branch: Input::from("feat/lo"),
+            base: Input::from("main"),
+            purpose: Input::default(),
+            focus: NewField::Branch,
+            suggestions: vec!["feat/logout".into()],
+            suggestion: Some(0),
+            error: Some("branch already checked out".into()),
+        };
+        vec![
+            Mode::Normal,
+            Mode::Filter,
+            Mode::Help { scroll: 0 },
+            Mode::Help { scroll: 500 },
+            Mode::StatePicker { selected: 2 },
+            Mode::StatePicker { selected: 99 },
+            Mode::EditMeta(meta_form.clone()),
+            Mode::EditMeta(MetaForm {
+                focus: MetaField::State,
+                ..meta_form.clone()
+            }),
+            Mode::EditMeta(MetaForm {
+                focus: MetaField::Link,
+                ..meta_form
+            }),
+            Mode::NewWorktree(new_form.clone()),
+            Mode::NewWorktree(NewForm {
+                focus: NewField::Purpose,
+                ..new_form
+            }),
+            Mode::NewWorktree(NewForm::default()),
+            Mode::Confirm {
+                kind: ConfirmKind::Remove {
+                    key: WorktreeKey::Linked("login".into()),
+                    name: "feat/login".into(),
+                    path: PathBuf::from("/home/u/repo.worktrees/feat-login"),
+                    branch: Some("feat/login".into()),
+                    dirty: true,
+                    force: true,
+                    delete_branch: false,
+                },
+                hint: Some("uncommitted changes — press f to force".into()),
+            },
+            Mode::Confirm {
+                kind: ConfirmKind::Prune { orphans: 2 },
+                hint: None,
+            },
+        ]
+    }
+
+    pub const SIZES: &[(u16, u16)] = &[
+        (0, 0),
+        (1, 1),
+        (2, 1),
+        (1, 5),
+        (10, 3),
+        (40, 12),
+        (80, 24),
+        (99, 30),
+        (100, 30),
+        (120, 40),
+        (200, 60),
+    ];
+
+    /// Render `app` at `width`×`height` and return the buffer.
+    pub fn render(app: &App, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+        let mut ui = UiState::default();
+        terminal.draw(|f| draw(f, app, &mut ui)).expect("draw");
+        terminal.backend().buffer().clone()
+    }
+
+    /// Buffer contents as text, one line per row (wide-char continuation
+    /// cells contribute nothing).
+    pub fn text(buf: &Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Render at `width`×`height` and return the text.
+    pub fn screen(app: &App, width: u16, height: u16) -> String {
+        text(&render(app, width, height))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{self, NOW, SIZES, screen};
+    use super::*;
+    use crate::app::{Toast, ToastLevel};
+
+    #[test]
+    fn never_panics_in_any_mode_or_size() {
+        for mode in test_support::all_modes() {
+            for loading in [false, true] {
+                let mut app = test_support::app();
+                app.mode = mode.clone();
+                app.loading = loading;
+                for &(w, h) in SIZES {
+                    let _ = test_support::render(&app, w, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn never_panics_with_empty_app() {
+        let mut app = test_support::app();
+        app.worktrees.clear();
+        app.view.clear();
+        app.selected = 7;
+        for mode in test_support::all_modes() {
+            app.mode = mode;
+            for &(w, h) in SIZES {
+                let _ = test_support::render(&app, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn never_panics_with_out_of_range_view() {
+        let mut app = test_support::app();
+        app.view = vec![0, 42];
+        app.selected = 1;
+        for &(w, h) in SIZES {
+            let _ = test_support::render(&app, w, h);
+        }
+    }
+
+    #[test]
+    fn header_shows_repo_counts_and_sort() {
+        let app = test_support::app();
+        let s = screen(&app, 120, 30);
+        let header = s.lines().next().unwrap_or_default();
+        assert!(header.contains("wt · repo"), "{header}");
+        assert!(header.contains("● 2"), "active chip: {header}");
+        assert!(header.contains("◎ 1"), "review chip: {header}");
+        assert!(header.contains("✖ 1"), "blocked chip: {header}");
+        assert!(header.contains("✔ 1"), "done chip: {header}");
+        assert!(
+            !header.contains("○"),
+            "zero planned count skipped: {header}"
+        );
+        assert!(header.contains("sort:smart"), "{header}");
+    }
+
+    #[test]
+    fn header_shows_hidden_and_spinner() {
+        let mut app = test_support::app();
+        app.hide_done = true;
+        app.loading = true;
+        let s = screen(&app, 120, 30);
+        let header = s.lines().next().unwrap_or_default();
+        assert!(header.contains("hidden"), "{header}");
+        assert!(header.contains(theme::spinner(app.tick)), "{header}");
+    }
+
+    #[test]
+    fn filter_mode_shows_filter_and_sets_cursor() {
+        let mut app = test_support::app();
+        app.filter = Input::from("log");
+        app.mode = Mode::Filter;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).expect("backend");
+        let mut ui = UiState::default();
+        terminal.draw(|f| draw(f, &app, &mut ui)).expect("draw");
+        let s = test_support::text(terminal.backend().buffer());
+        let header = s.lines().next().unwrap_or_default();
+        assert!(header.contains("/ log"), "{header}");
+        let pos = terminal.get_cursor_position().expect("cursor");
+        assert_eq!(pos.y, 0);
+        let col = header
+            .find("/ log")
+            .map(|b| header[..b].chars().count())
+            .unwrap_or_default();
+        assert_eq!(usize::from(pos.x), col + 2 + 3, "cursor after 'log'");
+    }
+
+    #[test]
+    fn narrow_footer_drops_whole_hints_but_keeps_help() {
+        let app = test_support::app();
+        for width in [20, 40, 60, 80] {
+            let s = screen(&app, width, 24);
+            let footer = s.lines().last().unwrap_or_default().trim_end().to_owned();
+            assert!(footer.ends_with("? help"), "{width}: {footer}");
+            assert!(
+                footer.starts_with(" n new") || width < 30,
+                "{width}: {footer}"
+            );
+        }
+        let hints = [("a", "aa"), ("b", "bb"), ("?", "help")];
+        assert_eq!(fitting_hints(&hints, 100).len(), 3);
+        assert_eq!(fitting_hints(&hints, 14), [("a", "aa"), ("?", "help")]);
+        assert_eq!(fitting_hints(&hints, 3), [("?", "help")]);
+        assert_eq!(fitting_hints(&[], 10), Vec::<(&str, &str)>::new());
+    }
+
+    #[test]
+    fn footer_hints_toast_and_busy() {
+        let mut app = test_support::app();
+        let s = screen(&app, 120, 30);
+        let footer = s.lines().last().unwrap_or_default().to_owned();
+        assert!(footer.contains("n new"), "{footer}");
+        assert!(footer.contains("? help"), "{footer}");
+
+        app.toast = Some(Toast {
+            text: "Saved".into(),
+            level: ToastLevel::Success,
+            until_tick: 10,
+        });
+        let s = screen(&app, 120, 30);
+        assert!(s.lines().last().unwrap_or_default().contains("✓ Saved"));
+
+        app.tick = 10;
+        let s = screen(&app, 120, 30);
+        assert!(!s.contains("Saved"), "expired toast hidden");
+
+        app.busy = Some("Creating feat/x…".into());
+        let s = screen(&app, 120, 30);
+        assert!(
+            s.lines()
+                .last()
+                .unwrap_or_default()
+                .contains("Creating feat/x…")
+        );
+    }
+
+    #[test]
+    fn wide_layout_is_side_by_side_and_narrow_is_stacked() {
+        let app = test_support::app();
+        let wide = screen(&app, 120, 30);
+        // The list and detail titles share a row in the wide layout.
+        let row = wide.lines().nth(1).unwrap_or_default();
+        assert!(
+            row.contains("Worktrees") && row.contains("feat/login"),
+            "{row}"
+        );
+
+        let narrow = screen(&app, 80, 30);
+        let row = narrow.lines().nth(1).unwrap_or_default();
+        assert!(row.contains("Worktrees"), "{row}");
+        assert!(
+            narrow.lines().skip(2).any(|l| l.contains("Purpose")),
+            "detail below the list"
+        );
+    }
+
+    #[test]
+    fn truncate_helpers() {
+        assert_eq!(truncate("hello", 10), "hello");
+        assert_eq!(truncate("hello world", 6), "hello…");
+        assert_eq!(truncate("hello", 0), "");
+        assert_eq!(truncate("日本語テキスト", 5), "日本…");
+        assert_eq!(truncate_start("/a/b/c/d", 5), "…/c/d");
+        assert_eq!(truncate_start("abc", 3), "abc");
+        assert_eq!(truncate_start("abc", 0), "");
+    }
+
+    #[test]
+    fn display_path_abbreviates_home() {
+        let home = Path::new("/home/u");
+        assert_eq!(display_path(Path::new("/home/u/x/y"), Some(home)), "~/x/y");
+        assert_eq!(display_path(Path::new("/home/u"), Some(home)), "~");
+        assert_eq!(display_path(Path::new("/srv/x"), Some(home)), "/srv/x");
+        assert_eq!(display_path(Path::new("/srv/x"), None), "/srv/x");
+    }
+
+    #[test]
+    fn badges() {
+        let text = |l: &Load<GitSnapshot>| {
+            git_badges(l)
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        assert_eq!(text(&Load::Pending), "⋯");
+        assert_eq!(text(&Load::Failed("x".into())), "✗");
+        assert_eq!(text(&Load::Ready(GitSnapshot::default())), "✓");
+        let app = test_support::app();
+        assert_eq!(text(&app.worktrees[1].snapshot), "+1 ~2 ?1 ↑3 ↓1");
+        let _ = NOW;
+    }
+}
