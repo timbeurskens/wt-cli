@@ -68,13 +68,14 @@ const FIELD_DOCS: &[(&str, &str)] = &[
         "Claude Code command for prompts run from the TUI (c), may include arguments.\n\
          wt appends `-p --output-format stream-json --verbose` and passes the prompt\n\
          on stdin. Headless runs cannot answer permission prompts, so pick a\n\
-         permission mode here, e.g. `claude --permission-mode auto`.",
+         permission mode here, e.g. `claude --permission-mode acceptEdits`.",
     ),
 ];
 
-/// Default [`Config::claude_command`]: file edits are allowed without a
-/// prompt; anything else that needs permission is refused in a headless run.
-pub const DEFAULT_CLAUDE_COMMAND: &str = "claude --permission-mode acceptEdits";
+/// Default [`Config::claude_command`]: auto mode, which approves or refuses
+/// each tool call that needs permission on its own, since a headless run
+/// cannot prompt.
+pub const DEFAULT_CLAUDE_COMMAND: &str = "claude --permission-mode auto";
 
 /// Default worktree location template. See [`render_worktree_path`].
 pub const DEFAULT_WORKTREE_PATH: &str = "{repo_parent}/{repo}.worktrees/{branch}";
@@ -520,10 +521,7 @@ mod tests {
     #[test]
     fn claude_argv_splits_and_defaults() {
         let mut cfg = Config::default();
-        assert_eq!(
-            cfg.claude_argv(),
-            ["claude", "--permission-mode", "acceptEdits"]
-        );
+        assert_eq!(cfg.claude_argv(), ["claude", "--permission-mode", "auto"]);
         cfg.claude_command = "  ".into();
         assert_eq!(cfg.claude_argv(), ["claude"]);
         cfg.claude_command = "claude --append-system-prompt 'be brief'".into();

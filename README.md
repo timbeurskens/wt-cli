@@ -167,7 +167,7 @@ wt config --default > "$(wt config --path)"
 | `refresh_interval_secs` | `30` | Automatic status refresh interval; `0` disables (focus changes and `r` still refresh). |
 | `hide_done` | `false` | Hide `done` worktrees at startup. |
 | `recent_commits` | `10` | Commits shown in the detail pane. |
-| `claude_command` | `"claude --permission-mode acceptEdits"` | Claude Code command for `c` / `C`, may include arguments. `wt` appends `-p --output-format stream-json --verbose` for headless runs. |
+| `claude_command` | `"claude --permission-mode auto"` | Claude Code command for `c` / `C`, may include arguments. `wt` appends `-p --output-format stream-json --verbose` for headless runs. |
 
 Unknown keys are rejected so typos surface immediately.
 
@@ -193,11 +193,11 @@ a time; a new prompt replaces the record of the previous, finished run.
   it started (after confirmation). On a finished run, `x` deletes the
   record. Removing a worktree stops its run.
 - **Permissions**: a headless run cannot ask you anything, so tool calls
-  that need permission are refused. The default `claude_command` allows
-  file edits (`--permission-mode acceptEdits`); everything else follows
-  your Claude Code settings. Choose another mode in the config, e.g.
-  `claude_command = "claude --permission-mode auto"`. Refused calls show up
-  in the detail pane.
+  that would need a prompt are refused. The default `claude_command` uses
+  auto mode (`--permission-mode auto`), which approves or refuses each such
+  call on its own. Choose another mode in the config, e.g.
+  `claude_command = "claude --permission-mode acceptEdits"` to allow only
+  file edits. Refused calls show up in the detail pane.
 - `wt show` prints the latest run, and `wt list --json` includes it as
   `claude`.
 

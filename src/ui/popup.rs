@@ -951,7 +951,7 @@ mod tests {
             "Claude · feat/login",
             "Prompt",
             "what should Claude do",
-            "claude --permission-mode acceptEdits -p",
+            "claude --permission-mode auto -p",
             "~/repo.worktrees/feat-login",
             "replaces the record of the previous run (done)",
             "↵ run",
