@@ -14,8 +14,10 @@ use crate::app::{Effect, Msg};
 use crate::claude::{self, StartRequest};
 use crate::config::Config;
 use crate::git::{NewWorktree, Repo};
+use crate::merge::{self, CleanTarget, MergeRequest};
 use crate::meta::WorktreeMeta;
 use crate::model::{GitSnapshot, WorktreeKey};
+use crate::review::{self, PublishRequest};
 use crate::{timefmt, workspace};
 
 /// Dispatches background effects onto the rayon pool.
@@ -25,6 +27,8 @@ pub struct Worker {
     recent_commits: usize,
     /// Claude command (program + args), see [`Config::claude_argv`].
     claude_command: Arc<[String]>,
+    /// Shell command run when a Claude run ends, see [`Config::notify`].
+    notify: Option<Arc<str>>,
     tx: Sender<Msg>,
 }
 
@@ -36,6 +40,7 @@ impl Worker {
             repo: Arc::new(repo),
             recent_commits: config.recent_commits,
             claude_command: config.claude_argv().into(),
+            notify: config.notify().map(Arc::from),
             tx,
         }
     }
@@ -56,6 +61,11 @@ impl Worker {
                 | Effect::StartClaude { .. }
                 | Effect::StopClaude { .. }
                 | Effect::DismissClaude { .. }
+                | Effect::LoadPrs
+                | Effect::LoadDiff { .. }
+                | Effect::Merge { .. }
+                | Effect::Publish { .. }
+                | Effect::CleanMerged(_)
         )
     }
 
@@ -98,6 +108,7 @@ impl Worker {
                 resume,
             } => {
                 let command = Arc::clone(&self.claude_command);
+                let notify = self.notify.clone();
                 let tx = self.tx.clone();
                 self.spawn_job(move |repo| {
                     let req = StartRequest {
@@ -105,6 +116,7 @@ impl Worker {
                         prompt: &prompt,
                         resume: resume.as_deref(),
                         command: &command,
+                        notify: notify.as_deref(),
                         now: timefmt::now(),
                     };
                     start_claude(repo, key, &req, tx)
@@ -115,6 +127,17 @@ impl Worker {
             }
             Effect::DismissClaude { key, epoch } => {
                 self.spawn_job(move |repo| dismiss_claude(repo, key, epoch));
+            }
+            Effect::LoadPrs => self.spawn_job(load_prs),
+            Effect::LoadDiff { key, path, base } => {
+                self.spawn_job(move |repo| load_diff(repo, key, path, base.as_deref()));
+            }
+            Effect::Merge { key, target, req } => {
+                self.spawn_job(move |repo| merge_into(repo, key, target, &req));
+            }
+            Effect::Publish { key, req } => self.spawn_job(move |repo| publish(repo, key, &req)),
+            Effect::CleanMerged(targets) => {
+                self.spawn_job(move |repo| clean_merged(repo, &targets));
             }
             other => return Some(other),
         }
@@ -304,6 +327,49 @@ pub fn dismiss_claude(repo: &Repo, key: WorktreeKey, epoch: u64) -> Msg {
             refresh: false,
         },
     }
+}
+
+/// `gh pr list` for the repository → `Msg::Prs`.
+pub fn load_prs(repo: &Repo) -> Msg {
+    Msg::Prs(crate::github::load(&repo.root))
+}
+
+/// What the worktree changed since `base` → `Msg::Diff` (path echoed).
+pub fn load_diff(repo: &Repo, key: WorktreeKey, path: PathBuf, base: Option<&str>) -> Msg {
+    let result = review::load(repo, &path, base).map_err(|e| err_string(&e));
+    Msg::Diff { key, path, result }
+}
+
+/// Merge `key` into `target` → `Msg::Merged`.
+pub fn merge_into(repo: &Repo, key: WorktreeKey, target: WorktreeKey, req: &MergeRequest) -> Msg {
+    Msg::Merged {
+        key,
+        target,
+        target_branch: req.target_branch.clone(),
+        result: merge::merge(repo, req).map_err(|e| e.to_string()),
+    }
+}
+
+/// Commit, push, open a PR → `Msg::Published`.
+pub fn publish(repo: &Repo, key: WorktreeKey, req: &PublishRequest) -> Msg {
+    Msg::Published {
+        key,
+        result: review::publish(repo, req),
+    }
+}
+
+/// Remove merged worktrees one after the other (git serialises worktree
+/// administration anyway) → `Msg::Cleaned`.
+pub fn clean_merged(repo: &Repo, targets: &[CleanTarget]) -> Msg {
+    let mut removed = Vec::new();
+    let mut failed = Vec::new();
+    for target in targets {
+        match merge::clean(repo, target) {
+            Ok(()) => removed.push(target.key.clone()),
+            Err(e) => failed.push((target.branch.clone(), e)),
+        }
+    }
+    Msg::Cleaned { removed, failed }
 }
 
 /// Lock (`Some(reason)`) or unlock (`None`) → `Msg::OpResult { refresh: true }`.

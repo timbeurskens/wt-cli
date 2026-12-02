@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, HighlightSpacing, List, ListItem, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use super::{UiState, claude_badge, git_badges, spans_width, theme, truncate};
+use super::{UiState, claude_badge, git_badges, pr_badge, spans_width, theme, truncate};
 use crate::app::App;
 use crate::model::Worktree;
 use crate::timefmt;
@@ -177,6 +177,10 @@ fn row(app: &App, wt: &Worktree, width: usize, selected: bool) -> Line<'static> 
 /// markers, age.
 fn right_badges(app: &App, wt: &Worktree) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
+    if let Some(badge) = pr_badge(app, wt) {
+        spans.extend(badge);
+        spans.push(Span::raw(" "));
+    }
     if let Some(badge) = claude_badge(app, &wt.info.key) {
         spans.push(badge);
         spans.push(Span::raw(" "));

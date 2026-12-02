@@ -8,6 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::app::ToastLevel;
 use crate::claude::RunState;
+use crate::github::{Checks, PrState};
 use crate::meta::WorkState;
 
 /// Primary accent (titles, focused borders, key hints).
@@ -211,6 +212,53 @@ pub fn toast_icon(level: ToastLevel) -> &'static str {
         ToastLevel::Info => "ℹ",
         ToastLevel::Success => "✓",
         ToastLevel::Error => "✗",
+    }
+}
+
+/// Pull request number / state by PR state.
+pub fn pr(state: PrState) -> Style {
+    match state {
+        PrState::Open => Style::new().fg(Color::Green),
+        PrState::Draft => dim(),
+        PrState::Merged => Style::new().fg(Color::Magenta),
+        PrState::Closed => Style::new().fg(Color::Red),
+    }
+}
+
+/// CI checks glyph (empty without checks).
+pub fn checks_glyph(checks: Checks) -> &'static str {
+    match checks {
+        Checks::None => "",
+        Checks::Pending => "●",
+        Checks::Passing => "✓",
+        Checks::Failing => "✗",
+    }
+}
+
+/// CI checks colour.
+pub fn checks(checks: Checks) -> Style {
+    match checks {
+        Checks::None => dim(),
+        Checks::Pending => warning(),
+        Checks::Passing => clean(),
+        Checks::Failing => error(),
+    }
+}
+
+/// Style of one line of a unified diff.
+pub fn diff_line(line: &str) -> Style {
+    if line.starts_with("diff --git") {
+        heading()
+    } else if line.starts_with("+++") || line.starts_with("---") || line.starts_with("index ") {
+        dim()
+    } else if line.starts_with("@@") {
+        Style::new().fg(ACCENT)
+    } else if line.starts_with('+') {
+        Style::new().fg(Color::Green)
+    } else if line.starts_with('-') {
+        Style::new().fg(Color::Red)
+    } else {
+        Style::new()
     }
 }
 

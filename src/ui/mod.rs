@@ -10,6 +10,7 @@
 mod detail;
 mod list;
 mod popup;
+mod review;
 mod theme;
 
 use std::borrow::Cow;
@@ -63,7 +64,11 @@ pub fn draw(frame: &mut Frame, app: &App, ui: &mut UiState) {
     };
 
     let mut cursor = header.and_then(|h| render_header(frame, h, app));
-    render_body(frame, body, app, ui);
+    if let Mode::Review(view) = &app.mode {
+        review::render(frame, body, app, view);
+    } else {
+        render_body(frame, body, app, ui);
+    }
     if let Some(f) = footer {
         render_footer(frame, f, app);
     }
@@ -241,6 +246,8 @@ fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
             ("p", "pin"),
             ("d", "remove"),
             ("c", "claude"),
+            ("R", "review"),
+            ("m", "merge"),
             ("↵", "cd"),
             ("/", "filter"),
             ("q", "quit"),
@@ -277,6 +284,21 @@ fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
             &[("↵", "run"), ("tab", "session"), ("esc", "cancel")]
         }
         Mode::ClaudePrompt(_) => &[("↵", "run"), ("esc", "cancel")],
+        // The review's actions are listed on its border.
+        Mode::Review(_) => &[
+            ("j/k", "scroll"),
+            ("g/G", "top/end"),
+            ("o", "editor"),
+            ("C", "claude"),
+            ("r", "reload"),
+            ("esc", "close"),
+        ],
+        Mode::MergeInto(_) => &[
+            ("j/k", "target"),
+            ("s", "style"),
+            ("↵", "merge"),
+            ("esc", "cancel"),
+        ],
         Mode::Confirm { .. } => &[
             ("y", "confirm"),
             ("n", "cancel"),
@@ -448,6 +470,18 @@ fn claude_badge(app: &App, key: &WorktreeKey) -> Option<Span<'static>> {
     ))
 }
 
+/// `#12✓` badge of a worktree's pull request, coloured by PR state and CI
+/// checks; `None` without a known PR.
+fn pr_badge(app: &App, wt: &crate::model::Worktree) -> Option<Vec<Span<'static>>> {
+    let pr = app.pr_of(wt)?;
+    let mut spans = vec![Span::styled(format!("#{}", pr.number), theme::pr(pr.state))];
+    let glyph = theme::checks_glyph(pr.checks);
+    if !glyph.is_empty() && pr.state.is_open() {
+        spans.push(Span::styled(glyph, theme::checks(pr.checks)));
+    }
+    Some(spans)
+}
+
 /// Total display width of `spans`.
 fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(Span::width).sum()
@@ -465,14 +499,16 @@ pub(crate) mod test_support {
 
     use super::{UiState, draw};
     use crate::app::{
-        App, AppInit, ClaudeField, ClaudeForm, ConfirmKind, Input, MetaField, MetaForm, Mode,
-        NewField, NewForm, SortKey,
+        App, AppInit, ClaudeField, ClaudeForm, ConfirmKind, Input, MergeForm, MergeTarget,
+        MetaField, MetaForm, Mode, NewField, NewForm, ReviewView, SortKey,
     };
     use crate::claude::{ClaudeRun, RunState};
     use crate::config::{Config, PathContext};
     use crate::git::{CommitInfo, FileChange, StatusSummary, WorktreeInfo};
+    use crate::merge::CleanTarget;
     use crate::meta::{MetaFile, WorkState, WorktreeMeta};
     use crate::model::{GitSnapshot, Load, Worktree, WorktreeKey};
+    use crate::review::{PublishRequest, ReviewDiff};
 
     pub const NOW: i64 = 1_750_000_000;
 
@@ -607,6 +643,7 @@ pub(crate) mod test_support {
                 pinned: true,
                 created_at: Some(NOW - 30 * 86_400),
                 updated_at: Some(NOW - 86_400),
+                merged: None,
             },
         );
         meta.worktrees.insert(
@@ -638,6 +675,7 @@ pub(crate) mod test_support {
             default_base: Some("main".into()),
             meta,
             now: NOW,
+            has_remote: false,
         });
         app.worktrees = vec![main, login, spike, gone, done];
         app.branches = vec![
@@ -786,7 +824,115 @@ pub(crate) mod test_support {
                 },
                 hint: None,
             },
+            Mode::Review(review_view(Load::Ready(review_diff()))),
+            Mode::Review(ReviewView {
+                scroll: 10_000,
+                ..review_view(Load::Ready(review_diff()))
+            }),
+            Mode::Review(review_view(Load::Pending)),
+            Mode::Review(review_view(Load::Failed("bad revision".into()))),
+            Mode::Review(review_view(Load::Ready(ReviewDiff {
+                base: "main".into(),
+                ..ReviewDiff::default()
+            }))),
+            Mode::MergeInto(merge_form()),
+            Mode::MergeInto(MergeForm {
+                changes: 0,
+                error: Some("main has uncommitted changes".into()),
+                ..merge_form()
+            }),
+            Mode::Confirm {
+                kind: ConfirmKind::Publish {
+                    key: WorktreeKey::Linked("login".into()),
+                    name: "feat/login".into(),
+                    req: PublishRequest {
+                        path: PathBuf::from("/home/u/repo.worktrees/feat-login"),
+                        branch: "feat/login".into(),
+                        base: Some("main".into()),
+                        title: "Implement the OAuth login flow".into(),
+                        body: "body".into(),
+                    },
+                    changes: 3,
+                    existing: None,
+                },
+                hint: None,
+            },
+            Mode::Confirm {
+                kind: ConfirmKind::CleanMerged {
+                    targets: vec![CleanTarget {
+                        key: WorktreeKey::Linked("docs".into()),
+                        path: PathBuf::from("/home/u/repo.worktrees/docs"),
+                        branch: "docs/readme".into(),
+                        head: "0123".into(),
+                        reason: "PR #9 merged".into(),
+                    }],
+                    skipped: vec![(
+                        "feat/login".into(),
+                        "has uncommitted or untracked files".into(),
+                    )],
+                },
+                hint: None,
+            },
         ]
+    }
+
+    pub fn review_diff() -> ReviewDiff {
+        let mut diff = crate::review::parse_patch(
+            "diff --git a/src/auth.rs b/src/auth.rs\n\
+             index 1..2 100644\n\
+             --- a/src/auth.rs\n\
+             +++ b/src/auth.rs\n\
+             @@ -1,2 +1,2 @@\n\
+             -fn refresh() {}\n\
+             +fn refresh() -> Result<Token> {}\n\
+             \tunchanged\n",
+        );
+        diff.base = "main".into();
+        diff.commits = vec![CommitInfo {
+            sha: "abc1234".into(),
+            subject: "Handle expired refresh tokens".into(),
+            author: "claude".into(),
+            timestamp: NOW - 60,
+        }];
+        diff.untracked = vec!["src/token_cache.rs".into()];
+        diff
+    }
+
+    fn review_view(diff: Load<ReviewDiff>) -> ReviewView {
+        ReviewView {
+            key: WorktreeKey::Linked("login".into()),
+            name: "feat/login".into(),
+            path: PathBuf::from("/home/u/repo.worktrees/feat-login"),
+            diff,
+            scroll: 0,
+        }
+    }
+
+    pub fn merge_form() -> MergeForm {
+        MergeForm {
+            key: WorktreeKey::Linked("login".into()),
+            source_path: PathBuf::from("/home/u/repo.worktrees/feat-login"),
+            source_branch: "feat/login".into(),
+            targets: vec![
+                MergeTarget {
+                    key: WorktreeKey::Main,
+                    branch: "main".into(),
+                    path: PathBuf::from("/home/u/repo"),
+                    dirty: false,
+                },
+                MergeTarget {
+                    key: WorktreeKey::Linked("docs".into()),
+                    branch: "docs/readme".into(),
+                    path: PathBuf::from("/home/u/repo.worktrees/docs"),
+                    dirty: true,
+                },
+            ],
+            selected: 0,
+            style: crate::merge::MergeStyle::Merge,
+            changes: 4,
+            subject: "Implement the OAuth login flow".into(),
+            error: None,
+        }
     }
 
     pub const SIZES: &[(u16, u16)] = &[
@@ -1072,5 +1218,117 @@ mod tests {
         let app = test_support::app();
         assert_eq!(text(&app.worktrees[1].snapshot), "+1 ~2 ?1 ↑3 ↓1");
         let _ = NOW;
+    }
+
+    #[test]
+    fn pr_badges_and_details() {
+        let mut app = test_support::app();
+        app.github.prs.insert(
+            "feat/login".into(),
+            crate::github::PullRequest {
+                number: 42,
+                title: "OAuth login".into(),
+                url: "https://github.com/o/r/pull/42".into(),
+                state: crate::github::PrState::Open,
+                review: Some(crate::github::Review::ChangesRequested),
+                checks: crate::github::Checks::Failing,
+                branch: "feat/login".into(),
+                head_oid: "x".into(),
+            },
+        );
+        app.github.loaded = true;
+        let s = screen(&app, 160, 40);
+        assert!(s.contains("#42✗"), "{s}");
+        assert!(
+            s.contains("#42 open · changes requested · ✗ checks failed"),
+            "{s}"
+        );
+        assert!(s.contains("OAuth login"), "{s}");
+        assert!(
+            s.contains("a sets ● active (PR #42 has changes requested)"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn review_view_shows_run_and_diff() {
+        let mut app = test_support::app_with_claude();
+        app.mode = test_support::all_modes()
+            .into_iter()
+            .find(|m| matches!(m, Mode::Review(v) if matches!(v.diff, Load::Ready(_)) && v.scroll == 0))
+            .unwrap();
+        let s = screen(&app, 120, 40);
+        assert!(s.contains("Review 2/2 feat/login"), "{s}");
+        assert!(
+            s.contains("Make the login flow handle expired"),
+            "prompt: {s}"
+        );
+        assert!(
+            s.contains("vs main · 1 file +1 −1 · 1 commit · 1 untracked"),
+            "{s}"
+        );
+        assert!(s.contains("Handle expired refresh tokens"), "{s}");
+        assert!(s.contains("?? src/token_cache.rs"), "{s}");
+        assert!(s.contains("+fn refresh() -> Result<Token> {}"), "{s}");
+        assert!(s.contains("a merge"), "accept merges without a remote: {s}");
+        app.has_remote = true;
+        assert!(screen(&app, 120, 40).contains("a publish PR"));
+    }
+
+    #[test]
+    fn review_view_scrolls_into_the_patch_and_clamps() {
+        let mut app = test_support::app_with_claude();
+        let mut diff = test_support::review_diff();
+        diff.patch = (0..100).map(|i| format!("+line {i}")).collect();
+        diff.truncated = true;
+        let view = |scroll| {
+            Mode::Review(crate::app::ReviewView {
+                key: WorktreeKey::Linked("login".into()),
+                name: "feat/login".into(),
+                path: std::path::PathBuf::from("/x"),
+                diff: Load::Ready(diff.clone()),
+                scroll,
+            })
+        };
+        app.mode = view(0);
+        let top = screen(&app, 80, 20);
+        assert!(
+            top.contains("vs main") && !top.contains("+line 99"),
+            "{top}"
+        );
+
+        // Past the header: the window starts inside the patch.
+        app.mode = view(60);
+        let mid = screen(&app, 80, 20);
+        assert!(!mid.contains("vs main"), "{mid}");
+        assert!(
+            mid.contains("+line 5") && !mid.contains("+line 99"),
+            "{mid}"
+        );
+
+        // Beyond the end: clamped so the last page shows, trailer included.
+        app.mode = view(10_000);
+        let end = screen(&app, 80, 20);
+        assert!(end.contains("+line 99"), "{end}");
+        assert!(end.contains("diff truncated"), "{end}");
+    }
+
+    #[test]
+    fn merge_dialog_lists_targets_style_and_warnings() {
+        let mut app = test_support::app();
+        app.mode = Mode::MergeInto(test_support::merge_form());
+        let s = screen(&app, 120, 40);
+        assert!(s.contains("Merge feat/login into:"), "{s}");
+        assert!(s.contains("docs/readme"), "{s}");
+        assert!(s.contains("uncommitted changes"), "{s}");
+        assert!(s.contains("merge commit (--no-ff)"), "{s}");
+        assert!(
+            s.contains("Merge feat/login: Implement the OAuth login flow"),
+            "{s}"
+        );
+        assert!(
+            s.contains("4 uncommitted changes in feat/login will be committed"),
+            "{s}"
+        );
     }
 }

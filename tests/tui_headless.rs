@@ -90,6 +90,7 @@ impl Harness {
             default_base: workspace.default_base(),
             meta: workspace.load_meta().unwrap(),
             now: NOW,
+            has_remote: false,
         });
         let mut h = Self {
             _tmp: tmp,
@@ -160,6 +161,7 @@ impl Harness {
                         prompt: &prompt,
                         resume: resume.as_deref(),
                         command: &command,
+                        notify: None,
                         now: wt::timefmt::now(),
                     };
                     let (tx, rx) = mpsc::channel();
@@ -559,6 +561,7 @@ fn claude_prompt_runs_and_shows_status() {
         default_base: h.workspace.default_base(),
         meta: h.workspace.load_meta().unwrap(),
         now: NOW,
+        has_remote: false,
     });
     assert!(h.app.claude_of(&main).is_none());
     let startup = h.app.startup_effects();

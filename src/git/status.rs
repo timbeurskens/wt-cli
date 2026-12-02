@@ -25,6 +25,12 @@ impl StatusSummary {
         self.staged == 0 && self.modified == 0 && self.untracked == 0 && self.conflicted == 0
     }
 
+    /// Staged, modified or conflicted files (untracked ones aside): what a
+    /// merge into this worktree would refuse.
+    pub fn has_tracked_changes(&self) -> bool {
+        self.staged + self.modified + self.conflicted > 0
+    }
+
     /// Total number of changed entries.
     pub fn change_count(&self) -> usize {
         self.files.len()

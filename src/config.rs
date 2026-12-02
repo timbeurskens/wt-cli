@@ -70,6 +70,24 @@ const FIELD_DOCS: &[(&str, &str)] = &[
          on stdin. Headless runs cannot answer permission prompts, so pick a\n\
          permission mode here, e.g. `claude --permission-mode acceptEdits`.",
     ),
+    (
+        "github_refresh_secs",
+        "Seconds between pull request / CI refreshes through the GitHub CLI (gh);\n\
+         0 disables. Switched off automatically without gh, a GitHub remote or a login.",
+    ),
+    (
+        "merge_style",
+        "How `m` / `wt merge` (and review accept without a remote) merge a worktree's\n\
+         branch into another worktree: \"merge\" (always a merge commit), \"ff\"\n\
+         (fast-forward only) or \"squash\" (one commit).",
+    ),
+    (
+        "notify_command",
+        "Command run (via sh) when a headless Claude run ends, even after wt has\n\
+         exited. Empty = none. $WT_WORKTREE is the worktree path, $WT_EXIT_CODE\n\
+         claude's exit status. macOS example:\n\
+         osascript -e 'display notification \"Claude finished\" with title \"wt\"'",
+    ),
 ];
 
 /// Default [`Config::claude_command`]: auto mode, which approves or refuses
@@ -110,6 +128,13 @@ pub struct Config {
     /// Claude Code command (program + arguments) for prompts run from the
     /// TUI; see [`crate::claude::run_argv`]. Blank → `claude`.
     pub claude_command: String,
+    /// Seconds between PR/CI refreshes through `gh`; 0 disables.
+    pub github_refresh_secs: u64,
+    /// How local merges land; see [`crate::merge::MergeStyle`].
+    pub merge_style: crate::merge::MergeStyle,
+    /// Shell command run when a headless Claude run ends (blank: none); see
+    /// [`crate::claude::NOTIFY_ENV`].
+    pub notify_command: String,
 }
 
 impl Default for Config {
@@ -124,6 +149,9 @@ impl Default for Config {
             hide_done: false,
             recent_commits: 10,
             claude_command: DEFAULT_CLAUDE_COMMAND.to_owned(),
+            github_refresh_secs: 120,
+            merge_style: crate::merge::MergeStyle::Merge,
+            notify_command: String::new(),
         }
     }
 }
@@ -216,6 +244,11 @@ impl Config {
     /// (whitespace splitting on parse error); blank → `["claude"]`.
     pub fn claude_argv(&self) -> Vec<String> {
         split_command(&self.claude_command, crate::claude::DEFAULT_PROGRAM)
+    }
+
+    /// [`Config::notify_command`], or `None` when blank.
+    pub fn notify(&self) -> Option<&str> {
+        first_non_blank([Some(self.notify_command.as_str())])
     }
 
     /// Resolve the shell program per the rules on [`Config::shell`].

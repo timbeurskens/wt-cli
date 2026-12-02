@@ -8,8 +8,11 @@ use std::path::PathBuf;
 
 use crate::claude::ClaudeRun;
 use crate::git::{NewWorktree, WorktreeInfo};
+use crate::github::{PrError, PullRequest};
+use crate::merge::{CleanTarget, MergeOutcome, MergeRequest};
 use crate::meta::{MetaFile, WorktreeMeta};
 use crate::model::{GitSnapshot, WorktreeKey};
+use crate::review::{PublishOutcome, PublishRequest, ReviewDiff};
 
 /// Work for the runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +85,28 @@ pub enum Effect {
         path: PathBuf,
         session: Option<String>,
     },
+    /// Fetch pull requests with `gh` → [`Msg::Prs`].
+    LoadPrs,
+    /// Load what the worktree at `path` changed since `base` → [`Msg::Diff`].
+    LoadDiff {
+        key: WorktreeKey,
+        path: PathBuf,
+        base: Option<String>,
+    },
+    /// Merge `key`'s branch into the worktree `target` → [`Msg::Merged`].
+    Merge {
+        key: WorktreeKey,
+        target: WorktreeKey,
+        req: MergeRequest,
+    },
+    /// Commit, push and open (or reuse) a PR → [`Msg::Published`].
+    Publish {
+        key: WorktreeKey,
+        req: PublishRequest,
+    },
+    /// Remove merged worktrees with their branches, one after the other →
+    /// [`Msg::Cleaned`].
+    CleanMerged(Vec<CleanTarget>),
 }
 
 /// Results and events fed back into `App::handle_msg`.
@@ -137,6 +162,32 @@ pub enum Msg {
     /// The Claude process started by this TUI for `key` has exited.
     ClaudeExited {
         key: WorktreeKey,
+    },
+    /// Outcome of [`Effect::LoadPrs`].
+    Prs(Result<Vec<PullRequest>, PrError>),
+    /// Outcome of [`Effect::LoadDiff`] (`path` echoed to drop stale results).
+    Diff {
+        key: WorktreeKey,
+        path: PathBuf,
+        result: Result<ReviewDiff, String>,
+    },
+    /// Outcome of [`Effect::Merge`].
+    Merged {
+        key: WorktreeKey,
+        target: WorktreeKey,
+        target_branch: String,
+        result: Result<MergeOutcome, String>,
+    },
+    /// Outcome of [`Effect::Publish`].
+    Published {
+        key: WorktreeKey,
+        result: Result<PublishOutcome, String>,
+    },
+    /// Outcome of [`Effect::CleanMerged`]: removed keys and `(name, error)`
+    /// of the ones that failed.
+    Cleaned {
+        removed: Vec<WorktreeKey>,
+        failed: Vec<(String, String)>,
     },
     /// Periodic tick (~4 Hz) with the current unix time.
     Tick {

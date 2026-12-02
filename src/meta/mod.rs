@@ -6,5 +6,5 @@
 mod model;
 mod store;
 
-pub use model::{MetaFile, WorkState, WorktreeMeta, parse_tags};
+pub use model::{MergeRecord, MetaFile, WorkState, WorktreeMeta, parse_tags};
 pub use store::{load, meta_path, save};

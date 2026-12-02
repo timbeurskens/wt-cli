@@ -44,13 +44,19 @@ pub fn run(options: RunOptions) -> anyhow::Result<Option<PathBuf>> {
     let RunOptions { start_dir, config } = options;
     let workspace = Workspace::open(&start_dir, config)?;
     let meta = workspace.load_meta()?;
+    // Two git probes before the first frame: run them side by side.
+    let (default_base, has_remote) = rayon::join(
+        || workspace.default_base(),
+        || crate::review::has_remote(&workspace.repo),
+    );
     let app = App::new(AppInit {
         repo_name: workspace.repo.name.clone(),
         path_ctx: workspace.path_context(),
         config: workspace.config.clone(),
-        default_base: workspace.default_base(),
+        default_base,
         meta,
         now: timefmt::now(),
+        has_remote,
     });
 
     let (tx, rx) = mpsc::channel();
@@ -206,7 +212,12 @@ impl Runtime {
             | Effect::LoadClaude(_)
             | Effect::StartClaude { .. }
             | Effect::StopClaude { .. }
-            | Effect::DismissClaude { .. } => None,
+            | Effect::DismissClaude { .. }
+            | Effect::LoadPrs
+            | Effect::LoadDiff { .. }
+            | Effect::Merge { .. }
+            | Effect::Publish { .. }
+            | Effect::CleanMerged(_) => None,
         };
         Ok(msg)
     }

@@ -48,11 +48,22 @@ const STDERR_FILE: &str = "stderr.log";
 const EXIT_FILE: &str = "exit";
 const STOPPED_FILE: &str = "stopped";
 
+/// Environment variable carrying the configured notify command into the
+/// wrapper (see [`WRAPPER`]); unset when none is configured.
+pub const NOTIFY_ENV: &str = "WT_NOTIFY_COMMAND";
+
 /// `sh -c` wrapper: run claude (`"$@"`), then record its exit status
-/// atomically in `$1/exit`. `$0` is only a process name.
+/// atomically in `$1/exit`, then run `$WT_NOTIFY_COMMAND` (if set) with
+/// `WT_WORKTREE` and `WT_EXIT_CODE` in its environment. The notify command
+/// runs after the exit file is written, so a slow or failing notifier never
+/// delays or changes the recorded outcome. `$0` is only a process name.
 const WRAPPER: &str = r#"d=$1; shift
 "$@"
-printf '%s\n' "$?" > "$d/exit.tmp" && mv -f "$d/exit.tmp" "$d/exit""#;
+s=$?
+printf '%s\n' "$s" > "$d/exit.tmp" && mv -f "$d/exit.tmp" "$d/exit"
+if [ -n "$WT_NOTIFY_COMMAND" ]; then
+  WT_WORKTREE=$PWD WT_EXIT_CODE=$s sh -c "$WT_NOTIFY_COMMAND" </dev/null >/dev/null 2>&1
+fi"#;
 
 /// First tail window scanned in `stream.jsonl`; grown ×4 (up to
 /// [`TAIL_MAX`]) while it contains no complete event — single events (tool
@@ -515,6 +526,8 @@ pub struct StartRequest<'a> {
     pub resume: Option<&'a str>,
     /// Configured command (program + arguments), see [`run_argv`].
     pub command: &'a [String],
+    /// Shell command to run when the run ends ([`NOTIFY_ENV`]), if any.
+    pub notify: Option<&'a str>,
     /// Unix seconds.
     pub now: i64,
 }
@@ -582,6 +595,10 @@ fn spawn(dir: &Path, req: &StartRequest<'_>) -> Result<Child> {
         .stdin(Stdio::from(open(PROMPT_FILE, false)?))
         .stdout(Stdio::from(open(STREAM_FILE, true)?))
         .stderr(Stdio::from(open(STDERR_FILE, true)?));
+    match req.notify {
+        Some(notify) => cmd.env(NOTIFY_ENV, notify),
+        None => cmd.env_remove(NOTIFY_ENV),
+    };
     detach(&mut cmd);
     cmd.spawn()
         .map_err(|e| Error::Invalid(format!("cannot start claude via sh: {e}")))
@@ -1019,6 +1036,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s|%s|%s
                 prompt: "do it",
                 resume: Some("old"),
                 command: &command,
+                notify: None,
                 now: 5,
             },
         )
@@ -1049,6 +1067,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s|%s|%s
                 prompt: "again",
                 resume: None,
                 command: &command,
+                notify: None,
                 now: 6,
             },
         )
@@ -1056,6 +1075,39 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s|%s|%s
         child.wait().unwrap();
         let run = wait_finished(&dir);
         assert!(run.result.unwrap().starts_with("again|"));
+    }
+
+    #[test]
+    fn notify_command_runs_after_the_exit_is_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let fake = script(&root, "fake-claude", "cat >/dev/null\nexit 3\n");
+        let dir = root.join("run");
+        let out = root.join("notified");
+        let notify = format!(
+            "test -f \"{}/exit\" && printf '%s %s' \"$WT_EXIT_CODE\" \"$WT_WORKTREE\" > \"{}\"",
+            dir.display(),
+            out.display()
+        );
+        let command = vec![fake.display().to_string()];
+        let (_, mut child) = start(
+            &dir,
+            &StartRequest {
+                worktree: &root,
+                prompt: "p",
+                resume: None,
+                command: &command,
+                notify: Some(&notify),
+                now: 0,
+            },
+        )
+        .unwrap();
+        child.wait().unwrap();
+        assert_eq!(wait_finished(&dir).exit_code, Some(3));
+        assert_eq!(
+            fs::read_to_string(&out).unwrap(),
+            format!("3 {}", root.display())
+        );
     }
 
     #[test]
@@ -1070,6 +1122,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s|%s|%s
                 prompt: "p",
                 resume: None,
                 command: &command,
+                notify: None,
                 now: 0,
             },
         )
@@ -1099,6 +1152,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s|%s|%s
             prompt: "p",
             resume: None,
             command: &command,
+            notify: None,
             now: 0,
         };
         assert!(

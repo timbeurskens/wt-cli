@@ -11,8 +11,8 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{display_path, hint_line, render_input, theme};
 use crate::app::{
-    App, BINDINGS, ClaudeField, ClaudeForm, ConfirmKind, Input, MetaField, MetaForm, Mode,
-    NewField, NewForm,
+    App, BINDINGS, ClaudeField, ClaudeForm, ConfirmKind, Input, MergeForm, MetaField, MetaForm,
+    Mode, NewField, NewForm,
 };
 use crate::claude::{ClaudeRun, RunState};
 use crate::meta::WorkState;
@@ -29,7 +29,11 @@ const HELP_WIDTH: u16 = 64;
 /// the focused text input.
 pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) -> Option<Position> {
     match &app.mode {
-        Mode::Normal | Mode::Filter => None,
+        Mode::Normal | Mode::Filter | Mode::Review(_) => None,
+        Mode::MergeInto(form) => {
+            render_merge_form(frame, area, app, form);
+            None
+        }
         Mode::Help { scroll } => {
             render_help(frame, area, *scroll);
             None
@@ -610,6 +614,95 @@ fn stop_claude_rows(app: &App, name: &str, run: Option<&ClaudeRun>) -> Vec<Row<'
     rows
 }
 
+// --------------------------------------------------------------- merge ----
+
+fn render_merge_form(frame: &mut Frame, area: Rect, app: &App, form: &MergeForm) {
+    let home = app.path_ctx.home.as_deref();
+    let mut rows: Vec<Row<'_>> = vec![
+        Row::Text(Line::default()),
+        Row::Wrapped(
+            Line::from(vec![
+                Span::raw("Merge "),
+                Span::styled(form.source_branch.clone(), theme::branch()),
+                Span::raw(" into:"),
+            ]),
+            Style::new(),
+        ),
+    ];
+    for (i, target) in form.targets.iter().enumerate() {
+        let mut spans = vec![
+            Span::styled(format!(" {} ", i + 1), theme::dim()),
+            Span::styled(target.branch.clone(), theme::branch()),
+            Span::styled(
+                format!("  {}", display_path(&target.path, home)),
+                theme::dim(),
+            ),
+        ];
+        if target.dirty {
+            spans.push(Span::styled("  uncommitted changes", theme::warning()));
+        }
+        let line = Line::from(spans);
+        rows.push(Row::Text(if i == form.selected {
+            line.style(theme::selected())
+        } else {
+            line
+        }));
+    }
+    rows.push(Row::Text(Line::default()));
+    rows.push(Row::Text(Line::from(vec![
+        Span::styled("style    ", theme::label()),
+        Span::styled(form.style.as_str().to_owned(), theme::bold()),
+        Span::styled(format!("  {}  ", form.style.description()), theme::dim()),
+        Span::styled("s", theme::key()),
+        Span::styled(" changes", theme::dim()),
+    ])));
+    rows.push(Row::Wrapped(
+        Line::from(vec![
+            Span::styled("message  ", theme::label()),
+            Span::raw(crate::merge::commit_message(
+                form.style,
+                &form.source_branch,
+                &form.subject,
+            )),
+        ]),
+        Style::new(),
+    ));
+    if form.changes > 0 {
+        rows.push(Row::Wrapped(
+            Line::raw(format!(
+                "⚠ {} uncommitted change{} in {} will be committed first as \"{}\"",
+                form.changes,
+                if form.changes == 1 { "" } else { "s" },
+                form.source_branch,
+                form.subject
+            )),
+            theme::warning(),
+        ));
+    }
+    rows.push(Row::Wrapped(
+        Line::raw("A conflicting merge is rolled back; the target stays as it was."),
+        theme::dim(),
+    ));
+    if let Some(err) = &form.error {
+        rows.push(Row::Text(Line::default()));
+        rows.push(Row::Wrapped(Line::raw(err.clone()), theme::error()));
+    }
+    rows.push(Row::Text(Line::default()));
+    let mut bottom = hint_line(&[
+        ("j/k", "target"),
+        ("s", "style"),
+        ("↵", "merge"),
+        ("esc", "cancel"),
+    ]);
+    bottom.spans.push(Span::raw(" "));
+    let width = FORM_WIDTH.min(area.width);
+    let height = rows_height(&rows, width.saturating_sub(4)).saturating_add(2);
+    let rect = popup_area(area, width, height);
+    let inner = frame_popup(frame, rect, title("Merge into…"), Some(bottom));
+    let inner = inner.inner(ratatui::layout::Margin::new(1, 0));
+    render_rows(frame, inner, &rows);
+}
+
 // ------------------------------------------------------------- confirm ----
 
 fn checkbox(checked: bool, label: String, key: &'static str) -> Line<'static> {
@@ -717,6 +810,94 @@ fn render_confirm(
         ConfirmKind::StopClaude { key, name } => {
             rows.extend(stop_claude_rows(app, name, app.claude_of(key)));
             "Stop Claude"
+        }
+        ConfirmKind::Publish {
+            name,
+            req,
+            changes,
+            existing,
+            ..
+        } => {
+            rows.push(Row::Wrapped(
+                Line::from(vec![
+                    Span::raw("Publish "),
+                    Span::styled(name.clone(), theme::bold()),
+                    Span::raw("?"),
+                ]),
+                Style::new(),
+            ));
+            rows.push(Row::Text(Line::default()));
+            if *changes > 0 {
+                rows.push(Row::Wrapped(
+                    Line::raw(format!(
+                        "1. commit {changes} uncommitted change{} as \"{}\"",
+                        if *changes == 1 { "" } else { "s" },
+                        req.title
+                    )),
+                    Style::new(),
+                ));
+            } else {
+                rows.push(Row::Text(Line::styled(
+                    "1. nothing to commit",
+                    theme::dim(),
+                )));
+            }
+            rows.push(Row::Wrapped(
+                Line::from(vec![
+                    Span::raw("2. push "),
+                    Span::styled(req.branch.clone(), theme::branch()),
+                ]),
+                Style::new(),
+            ));
+            let pr = if let Some(n) = existing {
+                format!("3. update the open PR #{n}")
+            } else {
+                let base = req
+                    .base
+                    .as_deref()
+                    .map_or_else(String::new, |b| format!(" against {b}"));
+                format!("3. open a PR{base}: \"{}\"", req.title)
+            };
+            rows.push(Row::Wrapped(Line::raw(pr), Style::new()));
+            "Publish"
+        }
+        ConfirmKind::CleanMerged { targets, skipped } => {
+            let n = targets.len();
+            rows.push(Row::Wrapped(
+                Line::raw(format!(
+                    "Remove {n} merged worktree{} and delete {}?",
+                    if n == 1 { "" } else { "s" },
+                    if n == 1 {
+                        "its branch"
+                    } else {
+                        "their branches"
+                    }
+                )),
+                theme::bold(),
+            ));
+            rows.push(Row::Text(Line::default()));
+            for target in targets {
+                rows.push(Row::Text(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(target.branch.clone(), theme::branch()),
+                    Span::styled(format!("  {}", target.reason), theme::dim()),
+                ])));
+            }
+            if !skipped.is_empty() {
+                rows.push(Row::Text(Line::default()));
+                rows.push(Row::Text(Line::styled("Kept:", theme::label())));
+                for (name, why) in skipped {
+                    rows.push(Row::Wrapped(
+                        Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(name.clone(), theme::branch()),
+                            Span::styled(format!("  {why}"), theme::warning()),
+                        ]),
+                        Style::new(),
+                    ));
+                }
+            }
+            "Clean up merged"
         }
     };
     if let Some(hint) = hint {

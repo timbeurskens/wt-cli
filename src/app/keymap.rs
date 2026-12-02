@@ -41,6 +41,14 @@ pub enum Action {
     OpenClaude,
     /// Stop the running Claude run, or dismiss a finished one.
     StopClaude,
+    /// Step through finished Claude runs with their diffs.
+    Review,
+    /// Merge the selected worktree's branch into another worktree.
+    MergeInto,
+    /// Remove worktrees whose work was merged (PR or local merge).
+    CleanMerged,
+    /// Set the workflow state the worktree's PR suggests.
+    ApplyPrState,
 }
 
 /// Help-table entry.
@@ -51,7 +59,7 @@ pub struct Binding {
     pub action: Action,
     pub description: &'static str,
     /// Help section heading: "Navigate", "Worktree", "Organize", "Claude",
-    /// "View", "General".
+    /// "Review", "View", "General".
     pub group: &'static str,
 }
 
@@ -73,6 +81,7 @@ const NAV: &str = "Navigate";
 const WT: &str = "Worktree";
 const ORG: &str = "Organize";
 const CLAUDE: &str = "Claude";
+const REVIEW: &str = "Review";
 const VIEW: &str = "View";
 const GEN: &str = "General";
 
@@ -91,6 +100,7 @@ const GEN: &str = "General";
 /// | `d`/`Delete` | `Remove`, `P` `Prune` |
 /// | `o` | `OpenEditor`, `t` `OpenShell`, `y` `CopyPath`, `u` `OpenLink` |
 /// | `c` | `RunClaude`, `C` `OpenClaude`, `x` `StopClaude` |
+/// | `R` | `Review`, `m` `MergeInto`, `M` `CleanMerged`, `a` `ApplyPrState` |
 /// | `r`/`F5` | `Refresh`, `S` `CycleSort`, `H` `ToggleHideDone` |
 /// | `?` | `Help`, `q`/`Ctrl-c` `Quit` |
 ///
@@ -131,6 +141,25 @@ pub const BINDINGS: &[Binding] = &[
         CLAUDE,
     ),
     bind("x", Action::StopClaude, "Stop / dismiss Claude run", CLAUDE),
+    bind("R", Action::Review, "Review finished Claude runs", REVIEW),
+    bind(
+        "m",
+        Action::MergeInto,
+        "Merge into another worktree",
+        REVIEW,
+    ),
+    bind(
+        "M",
+        Action::CleanMerged,
+        "Clean up merged worktrees",
+        REVIEW,
+    ),
+    bind(
+        "a",
+        Action::ApplyPrState,
+        "Apply the state the PR suggests",
+        REVIEW,
+    ),
     bind("/", Action::Filter, "Filter", VIEW),
     bind("Esc", Action::ClearFilter, "Clear filter", VIEW),
     bind("S", Action::CycleSort, "Cycle sort order", VIEW),
@@ -196,6 +225,10 @@ fn plain_action(code: KeyCode) -> Option<Action> {
         KeyCode::Char('c') => Action::RunClaude,
         KeyCode::Char('C') => Action::OpenClaude,
         KeyCode::Char('x') => Action::StopClaude,
+        KeyCode::Char('R') => Action::Review,
+        KeyCode::Char('m') => Action::MergeInto,
+        KeyCode::Char('M') => Action::CleanMerged,
+        KeyCode::Char('a') => Action::ApplyPrState,
         KeyCode::Char('/') => Action::Filter,
         KeyCode::Esc => Action::ClearFilter,
         KeyCode::Char('S') => Action::CycleSort,
@@ -265,7 +298,7 @@ mod tests {
                 b.action
             );
         }
-        assert_eq!(seen.len(), 31, "every Action variant must be bound");
+        assert_eq!(seen.len(), 35, "every Action variant must be bound");
     }
 
     #[test]
@@ -281,7 +314,7 @@ mod tests {
     #[test]
     fn groups_are_known_and_contiguous() {
         let groups = [
-            "Navigate", "Worktree", "Organize", "Claude", "View", "General",
+            "Navigate", "Worktree", "Organize", "Claude", "Review", "View", "General",
         ];
         let mut order = Vec::new();
         for b in BINDINGS {

@@ -15,7 +15,11 @@ use unicode_width::UnicodeWidthStr;
 use crate::claude::{self, ClaudeRun};
 use crate::config::Config;
 use crate::git::{CommitInfo, NewWorktree, StatusSummary, validate_branch_name};
-use crate::meta::{WorkState, WorktreeMeta, parse_tags};
+use crate::github::{self, PullRequest};
+use crate::merge::{self, MergeRequest, MergeStyle};
+use crate::meta::{MergeRecord, WorkState, WorktreeMeta, parse_tags};
+use crate::model::WorktreeKey;
+use crate::review;
 use crate::runtime::{self, RunOptions};
 use crate::shell::{self, Shell};
 use crate::timefmt;
@@ -58,6 +62,9 @@ pub enum Command {
         /// Only show worktrees in this state.
         #[arg(long, value_name = "STATE", value_parser = parse_state)]
         state: Option<WorkState>,
+        /// Also fetch pull requests and CI status with the GitHub CLI (gh).
+        #[arg(long)]
+        prs: bool,
     },
     /// Create a worktree (checking out BRANCH, or creating it from a base).
     New(NewArgs),
@@ -92,6 +99,16 @@ pub enum Command {
     },
     /// Prune stale worktree entries and drop orphaned metadata.
     Prune,
+    /// Merge a worktree's branch into another worktree (default: the current
+    /// worktree into the one with the base branch).
+    Merge(MergeArgs),
+    /// Remove merged worktrees and their branches: PR merged on GitHub, or
+    /// merged by `wt merge` — and unchanged since.
+    Clean {
+        /// Only show what would be removed.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     /// Print the shell integration script (eval it in your shell rc).
     Init {
         /// Target shell.
@@ -111,6 +128,31 @@ pub enum Command {
         #[arg(long)]
         default: bool,
     },
+}
+
+/// Arguments of `wt merge`.
+#[derive(Debug, Args)]
+pub struct MergeArgs {
+    /// Worktree to merge [default: the one containing the current directory].
+    pub query: Option<String>,
+    /// Worktree to merge into [default: the one with the base branch checked
+    /// out, else the main worktree].
+    #[arg(long, value_name = "QUERY")]
+    pub into: Option<String>,
+    /// merge (always a merge commit), ff (fast-forward only) or squash
+    /// [default: config `merge_style`].
+    #[arg(long, value_parser = parse_style)]
+    pub style: Option<MergeStyle>,
+    /// Commit uncommitted changes in the source worktree first.
+    #[arg(long)]
+    pub commit: bool,
+    /// Subject for that commit and the merge [default: the worktree's purpose].
+    #[arg(short, long)]
+    pub message: Option<String>,
+}
+
+fn parse_style(s: &str) -> Result<MergeStyle, String> {
+    s.parse()
 }
 
 /// Arguments of `wt new`.
@@ -230,7 +272,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     match command {
-        Command::List { json, state } => cmd_list(&ctx, json, state, &mut out),
+        Command::List { json, state, prs } => cmd_list(&ctx, json, state, prs, &mut out),
         Command::New(args) => cmd_new(&ctx, &args, &mut out),
         Command::Go { query } => {
             let entry = ctx.workspace()?.resolve(&query, &ctx.cwd)?;
@@ -249,6 +291,8 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             delete_branch,
         } => cmd_rm(&ctx, &query, force, delete_branch, &mut out),
         Command::Prune => cmd_prune(&ctx, &mut out),
+        Command::Merge(args) => cmd_merge(&ctx, &args, &mut out),
+        Command::Clean { dry_run } => cmd_clean(&ctx, dry_run, &mut out),
         Command::Init { shell } => {
             out.write_all(shell::init_script(shell).as_bytes())?;
             Ok(())
@@ -374,6 +418,16 @@ struct ListItem<'a> {
     status_error: Option<&'a str>,
     /// Latest headless Claude run (`null` if none).
     claude: Option<&'a ClaudeRun>,
+    /// Pull request of the branch: absent without `--prs`, `null` when the
+    /// branch has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[allow(
+        clippy::option_option,
+        reason = "absent and null mean different things"
+    )]
+    pr: Option<Option<&'a PullRequest>>,
+    /// Local merge recorded by `wt merge` (`null` if none).
+    merged: Option<&'a MergeRecord>,
 }
 
 #[derive(Debug, Serialize)]
@@ -394,30 +448,46 @@ fn cmd_list(
     ctx: &Ctx,
     json: bool,
     state: Option<WorkState>,
+    with_prs: bool,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     let ws = ctx.workspace()?;
-    let entries: Vec<Entry> = ws
-        .list_with_meta()?
-        .into_iter()
-        .filter(|e| state.is_none_or(|s| e.meta.state == s))
-        .collect();
-    let (statuses, runs): (Vec<StatusResult>, Vec<Option<ClaudeRun>>) = entries
-        .par_iter()
-        .map(|e| {
-            let status = e
-                .info
-                .has_checkout()
-                .then(|| ws.repo.status(&e.info.path).map_err(|err| err.to_string()));
-            (status, claude_run(&ws, e))
-        })
-        .unzip();
+    // The `gh` round trip runs alongside the local scan.
+    let (prs, scan) = rayon::join(
+        || with_prs.then(|| fetch_prs(&ws)),
+        || -> anyhow::Result<_> {
+            let entries: Vec<Entry> = ws
+                .list_with_meta()?
+                .into_iter()
+                .filter(|e| state.is_none_or(|s| e.meta.state == s))
+                .collect();
+            let (statuses, runs): (Vec<StatusResult>, Vec<Option<ClaudeRun>>) = entries
+                .par_iter()
+                .map(|e| {
+                    let status = e
+                        .info
+                        .has_checkout()
+                        .then(|| ws.repo.status(&e.info.path).map_err(|err| err.to_string()));
+                    (status, claude_run(&ws, &e.info.key))
+                })
+                .unzip();
+            Ok((entries, statuses, runs))
+        },
+    );
+    let (entries, statuses, runs) = scan?;
+    let pr_of = |e: &Entry| {
+        prs.as_ref()
+            .map(|map| e.info.branch.as_ref().and_then(|b| map.get(b)))
+    };
     if json {
         let items: Vec<ListItem<'_>> = entries
             .iter()
             .zip(&statuses)
             .zip(&runs)
-            .map(|((e, s), run)| list_item(e, s, run.as_ref()))
+            .map(|((e, s), run)| ListItem {
+                pr: pr_of(e),
+                ..list_item(e, s, run.as_ref())
+            })
             .collect();
         serde_json::to_writer_pretty(&mut *out, &items)?;
         writeln!(out)?;
@@ -426,7 +496,13 @@ fn cmd_list(
             .iter()
             .zip(&statuses)
             .zip(&runs)
-            .map(|((e, s), run)| table_row(e, s, run.as_ref()))
+            .map(|((e, s), run)| {
+                let mut row = table_row(e, s, run.as_ref());
+                if let Some(pr) = pr_of(e).flatten() {
+                    let _ = write!(row[2], " [PR #{} {}]", pr.number, pr_summary(pr));
+                }
+                row
+            })
             .collect();
         write_table(out, &rows)?;
     }
@@ -434,8 +510,8 @@ fn cmd_list(
 }
 
 /// The worktree's latest Claude run; unreadable records count as none.
-fn claude_run(ws: &Workspace, e: &Entry) -> Option<ClaudeRun> {
-    claude::read(&claude::run_dir(&ws.repo.common_dir, &e.info.key))
+fn claude_run(ws: &Workspace, key: &WorktreeKey) -> Option<ClaudeRun> {
+    claude::read(&claude::run_dir(&ws.repo.common_dir, key))
         .ok()
         .flatten()
 }
@@ -484,7 +560,38 @@ fn list_item<'a>(
         status,
         status_error,
         claude: run,
+        pr: None,
+        merged: e.meta.merged.as_ref(),
     }
+}
+
+/// PRs by branch, or empty (with a note on stderr) when they cannot be
+/// fetched.
+fn fetch_prs(ws: &Workspace) -> std::collections::HashMap<String, PullRequest> {
+    if !review::has_remote(&ws.repo) {
+        return std::collections::HashMap::new();
+    }
+    match github::load(&ws.repo.root) {
+        Ok(prs) => github::by_branch(prs),
+        Err(e) => {
+            eprintln!("wt: note: pull requests unavailable: {e}");
+            std::collections::HashMap::new()
+        }
+    }
+}
+
+/// `open · approved · checks passed`.
+fn pr_summary(pr: &PullRequest) -> String {
+    let mut parts = vec![pr.state.label()];
+    if pr.state.is_open() {
+        if let Some(review) = pr.review {
+            parts.push(review.label());
+        }
+        if pr.checks != github::Checks::None {
+            parts.push(pr.checks.label());
+        }
+    }
+    parts.join(" · ")
 }
 
 const PURPOSE_WIDTH: usize = 48;
@@ -730,18 +837,33 @@ fn cmd_show(ctx: &Ctx, query: Option<&str>, out: &mut dyn Write) -> anyhow::Resu
     let ws = ctx.workspace()?;
     let entry = ws.resolve_or_current(query, &ctx.cwd)?;
     let live = entry.info.has_checkout();
-    let status = live.then(|| ws.repo.status(&entry.info.path));
-    let commits = if live {
-        ws.repo
-            .recent_commits(&entry.info.path, ws.config.recent_commits.min(5))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let run = claude_run(&ws, &entry);
+    // The `gh` round trip runs alongside the local reads.
+    let (pr, (status, commits, run)) = rayon::join(
+        || match &entry.info.branch {
+            Some(branch) if review::has_remote(&ws.repo) => {
+                github::for_branch(&ws.repo.root, branch).unwrap_or_else(|e| {
+                    eprintln!("wt: note: pull request unavailable: {e}");
+                    None
+                })
+            }
+            _ => None,
+        },
+        || {
+            let status = live.then(|| ws.repo.status(&entry.info.path));
+            let commits = if live {
+                ws.repo
+                    .recent_commits(&entry.info.path, ws.config.recent_commits.min(5))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (status, commits, claude_run(&ws, &entry.info.key))
+        },
+    );
     let text = render_show(
         &entry,
         status.as_ref(),
+        pr.as_ref(),
         &commits,
         run.as_ref(),
         timefmt::now(),
@@ -753,6 +875,7 @@ fn cmd_show(ctx: &Ctx, query: Option<&str>, out: &mut dyn Write) -> anyhow::Resu
 fn render_show(
     e: &Entry,
     status: Option<&crate::Result<StatusSummary>>,
+    pr: Option<&PullRequest>,
     commits: &[CommitInfo],
     run: Option<&ClaudeRun>,
     now: i64,
@@ -832,6 +955,34 @@ fn render_show(
         None => "-".to_owned(),
     };
     field("status", &status_text);
+    if let Some(pr) = pr {
+        let _ = writeln!(
+            s,
+            "  {:<9}#{} {}  {}",
+            "pr",
+            pr.number,
+            pr_summary(pr),
+            pr.url
+        );
+        let _ = writeln!(s, "  {:<9}{}", "", pr.title);
+        if let Some(state) = github::suggested_state(pr, m.state) {
+            let _ = writeln!(
+                s,
+                "  {:<9}suggested state: {state} ({}) — wt set --state {state}",
+                "",
+                github::suggestion_reason(pr)
+            );
+        }
+    }
+    if let Some(merged) = &m.merged {
+        let _ = writeln!(
+            s,
+            "  {:<9}into {} on {}",
+            "merged",
+            merged.into,
+            timefmt::date(merged.at)
+        );
+    }
 
     if !commits.is_empty() {
         let _ = writeln!(s, "  commits");
@@ -951,6 +1102,187 @@ fn cmd_prune(ctx: &Ctx, out: &mut dyn Write) -> anyhow::Result<()> {
         out,
         "Pruned stale worktrees; dropped {dropped} orphaned metadata {noun}{runs}"
     )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- merge
+
+fn cmd_merge(ctx: &Ctx, args: &MergeArgs, out: &mut dyn Write) -> anyhow::Result<()> {
+    let ws = ctx.workspace()?;
+    let entries = ws.list_with_meta()?;
+    let source = match &args.query {
+        Some(q) => crate::workspace::resolve_in(&entries, q, &ctx.cwd)?,
+        None => crate::workspace::current_in(&entries, &ctx.cwd)
+            .context("not inside a worktree; name the worktree to merge")?,
+    };
+    let name = source.display_name();
+    let Some(source_branch) = source.info.branch.clone() else {
+        bail!("{name} is detached — there is no branch to merge");
+    };
+    let candidates = merge::targets(entries.iter().map(|e| &e.info), &source.info.key);
+    let target = match &args.into {
+        Some(q) => {
+            let t = crate::workspace::resolve_in(&entries, q, &ctx.cwd)?;
+            if !candidates.iter().any(|c| c.key == t.info.key) {
+                bail!(
+                    "cannot merge into {}: it must be another worktree with a branch checked out",
+                    t.display_name()
+                );
+            }
+            &t.info
+        }
+        None => merge::default_target(&candidates, ws.default_base().as_deref())
+            .context("no other worktree to merge into; check out the target branch in one first")?,
+    };
+    let target_branch = target.branch.clone().unwrap_or_default();
+    for (key, who) in [(&source.info.key, &name), (&target.key, &target_branch)] {
+        if claude_run(&ws, key).is_some_and(|r| r.is_running()) {
+            bail!("Claude is still working in {who}; wait for it or stop it first");
+        }
+    }
+    let run = claude_run(&ws, &source.info.key);
+    let subject = args.message.clone().unwrap_or_else(|| {
+        merge::subject(
+            &source.meta,
+            run.as_ref().map(|r| r.prompt.as_str()),
+            &source_branch,
+        )
+    });
+    let style = args.style.unwrap_or(ws.config.merge_style);
+    let req = MergeRequest {
+        source_path: source.info.path.clone(),
+        source_branch: source_branch.clone(),
+        target_path: target.path.clone(),
+        target_branch: target_branch.clone(),
+        style,
+        commit_first: args.commit.then(|| subject.clone()),
+        message: merge::commit_message(style, &source_branch, &subject),
+    };
+    let outcome = merge::merge(&ws.repo, &req).map_err(|e| match &e {
+        merge::MergeError::SourceDirty { branch } => {
+            anyhow::anyhow!("{branch} has uncommitted changes; pass --commit to commit them first")
+        }
+        _ => anyhow::anyhow!("{e}"),
+    })?;
+
+    let now = timefmt::now();
+    let mut meta_file = ws.load_meta()?;
+    let mut meta = meta_file.get_or_default(&source.info.key);
+    let finished = merge::mark_merged(
+        &mut meta,
+        source.info.is_main,
+        &target_branch,
+        &outcome,
+        now,
+    );
+    meta_file.upsert(&source.info.key, meta, now);
+    ws.save_meta(&meta_file)?;
+    // The run's work has landed: it no longer waits for review.
+    if run.as_ref().is_some_and(|r| r.state.is_finished()) {
+        let _ = claude::discard(&claude::run_dir(&ws.repo.common_dir, &source.info.key));
+    }
+
+    if outcome.committed {
+        writeln!(
+            out,
+            "Committed the uncommitted changes in {name}: {subject}"
+        )?;
+    }
+    let n = outcome.commits;
+    writeln!(
+        out,
+        "Merged {source_branch} into {target_branch} ({n} commit{}, {})",
+        if n == 1 { "" } else { "s" },
+        req.style
+    )?;
+    if finished {
+        writeln!(
+            out,
+            "{name} is now done; `wt clean` removes it with its branch"
+        )?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- clean
+
+fn cmd_clean(ctx: &Ctx, dry_run: bool, out: &mut dyn Write) -> anyhow::Result<()> {
+    let ws = ctx.workspace()?;
+    let entries = ws.list_with_meta()?;
+    // The `gh` round trip runs alongside the local scan.
+    let (prs, scan): (_, Vec<(Option<bool>, bool)>) = rayon::join(
+        || fetch_prs(&ws),
+        || {
+            entries
+                .par_iter()
+                .map(|e| {
+                    let dirty = e
+                        .info
+                        .has_checkout()
+                        .then(|| ws.repo.status(&e.info.path).ok().map(|s| !s.is_clean()))
+                        .flatten();
+                    let busy = claude_run(&ws, &e.info.key).is_some_and(|r| r.is_running());
+                    (dirty, busy)
+                })
+                .collect()
+        },
+    );
+    let mut targets = Vec::new();
+    for (e, (dirty, busy)) in entries.iter().zip(scan) {
+        let pr = e.info.branch.as_ref().and_then(|b| prs.get(b));
+        match merge::cleanable(&e.info, &e.meta, pr, dirty, busy) {
+            None => {}
+            Some(Err(why)) => writeln!(out, "keep         {}  ({why})", e.display_name())?,
+            Some(Ok(target)) => targets.push(target),
+        }
+    }
+    if targets.is_empty() {
+        writeln!(out, "No merged worktrees to clean up")?;
+        return Ok(());
+    }
+    let verb = if dry_run { "would remove" } else { "remove" };
+    for t in &targets {
+        writeln!(out, "{verb:<13}{}  ({})", t.branch, t.reason)?;
+    }
+    if dry_run {
+        return Ok(());
+    }
+    let mut meta_file = ws.load_meta()?;
+    let current = crate::workspace::current_in(&entries, &ctx.cwd).map(|e| &e.info.key);
+    let mut removed = 0;
+    let mut failures = 0;
+    let mut left_cwd = false;
+    for t in &targets {
+        match merge::clean(&ws.repo, t) {
+            Ok(()) => {
+                meta_file.remove(&t.key);
+                removed += 1;
+                left_cwd |= current == Some(&t.key);
+            }
+            Err(e) => {
+                eprintln!("wt: kept {}: {e}", t.branch);
+                failures += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        ws.save_meta(&meta_file)?;
+    }
+    writeln!(
+        out,
+        "Removed {removed} merged worktree{} and branch{}",
+        if removed == 1 { "" } else { "s" },
+        if removed == 1 { "" } else { "es" }
+    )?;
+    if left_cwd {
+        // The shell's cwd no longer exists: move it to the main worktree.
+        if let Some(main) = entries.iter().find(|e| e.info.is_main) {
+            ctx.emit_path(&main.info.path, false, &mut io::sink())?;
+        }
+    }
+    if failures > 0 {
+        bail!("{failures} merged worktree(s) could not be removed");
+    }
     Ok(())
 }
 

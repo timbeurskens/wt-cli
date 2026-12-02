@@ -417,3 +417,257 @@ fn not_a_repo_is_an_error() {
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.starts_with("wt: error:"), "{err}");
 }
+
+// ------------------------------------------------------- merge / clean / PRs
+
+impl Fixture {
+    /// Commits made by `wt` itself (merge commits, `--commit`) need an
+    /// identity in the git config the binary sees.
+    fn with_identity(self) -> Self {
+        fs::write(
+            self.base.join("gitconfig"),
+            "[user]\n\tname = t\n\temail = t@t\n[commit]\n\tgpgsign = false\n",
+        )
+        .unwrap();
+        self
+    }
+
+    fn git_in(&self, dir: &Path, args: &[&str]) -> String {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(dir);
+        self.env(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+#[test]
+fn merge_then_clean_in_a_local_only_repo() {
+    let fx = Fixture::new().with_identity();
+    fx.ok(&["new", "feat/x", "--purpose", "Add the feature"]);
+    let wt = fx.worktree_path("feat-x");
+    fs::write(wt.join("feature.txt"), "new\n").unwrap();
+
+    let err = fx.fails(&["merge", "feat/x"]);
+    assert!(
+        err.contains("uncommitted changes") && err.contains("--commit"),
+        "{err}"
+    );
+
+    let out = fx.ok(&["merge", "feat/x", "--commit"]);
+    assert!(
+        out.contains("Committed the uncommitted changes in feat/x: Add the feature"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Merged feat/x into main (1 commit, merge)"),
+        "{out}"
+    );
+    assert!(fx.repo.join("feature.txt").exists());
+    assert_eq!(
+        fx.git(&["log", "--format=%s", "-1"]),
+        "Merge feat/x: Add the feature\n"
+    );
+    assert_eq!(
+        fx.git(&["log", "--format=%s", "-1", "HEAD^2"]),
+        "Add the feature\n",
+        "the merged branch carries the committed changes"
+    );
+    let meta = fx.meta();
+    assert!(
+        meta.contains("state = \"done\"") && meta.contains("[worktrees.feat-x.merged]"),
+        "{meta}"
+    );
+    assert!(fx.ok(&["show", "feat/x"]).contains("merged   into main"));
+
+    let dry = fx.ok(&["clean", "--dry-run"]);
+    assert!(
+        dry.contains("would remove") && dry.contains("feat/x  (merged into main)"),
+        "{dry}"
+    );
+    assert!(wt.exists());
+
+    let out = fx.ok(&["clean"]);
+    assert!(
+        out.contains("Removed 1 merged worktree and branch"),
+        "{out}"
+    );
+    assert!(!wt.exists());
+    assert!(!fx.git(&["branch", "--list", "feat/x"]).contains("feat/x"));
+    assert!(!fx.meta().contains("feat-x"));
+    assert!(fx.ok(&["clean"]).contains("No merged worktrees"));
+}
+
+#[test]
+fn merge_conflict_is_rolled_back_and_squash_from_inside_the_worktree() {
+    let fx = Fixture::new().with_identity();
+    fx.ok(&["new", "feat/c"]);
+    let wt = fx.worktree_path("feat-c");
+    fs::write(wt.join("README"), "theirs\n").unwrap();
+    fx.git_in(&wt, &["commit", "-qam", "change readme"]);
+    fs::write(fx.repo.join("README"), "ours\n").unwrap();
+    fx.git(&["commit", "-qam", "main changes readme"]);
+
+    let err = fx.fails(&["merge", "feat/c"]);
+    assert!(
+        err.contains("merge conflicts in README") && err.contains("nothing changed"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.repo.join("README")).unwrap(),
+        "ours\n"
+    );
+    assert_eq!(fx.git(&["status", "--porcelain"]), "");
+    assert!(!fx.meta().contains("merged"), "nothing recorded");
+
+    // Resolve on the branch, then squash it in from inside the worktree.
+    fs::write(wt.join("README"), "ours\n").unwrap();
+    fs::write(wt.join("other.txt"), "x\n").unwrap();
+    fx.git_in(&wt, &["add", "."]);
+    fx.git_in(&wt, &["commit", "-qm", "align"]);
+    let out = fx.wt_in(
+        &wt,
+        &["merge", "--style", "squash", "-m", "Squashed feature"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fx.git(&["log", "--format=%s", "-1"]), "Squashed feature\n");
+    assert!(fx.repo.join("other.txt").exists());
+
+    // The squash left no ancestry, but the recorded head still allows cleanup.
+    assert!(fx.ok(&["clean"]).contains("Removed 1"));
+    assert!(!wt.exists());
+}
+
+#[test]
+fn merge_into_a_chosen_worktree_and_refusals() {
+    let fx = Fixture::new().with_identity();
+    fx.ok(&["new", "integration"]);
+    fx.ok(&["new", "feat/y"]);
+    let y = fx.worktree_path("feat-y");
+    fs::write(y.join("y.txt"), "y\n").unwrap();
+    fx.git_in(&y, &["add", "."]);
+    fx.git_in(&y, &["commit", "-qm", "y"]);
+
+    let out = fx.ok(&["merge", "feat/y", "--into", "integration", "--style", "ff"]);
+    assert!(
+        out.contains("Merged feat/y into integration (1 commit, ff)"),
+        "{out}"
+    );
+    assert!(fx.worktree_path("integration").join("y.txt").exists());
+    assert!(!fx.repo.join("y.txt").exists(), "main untouched");
+
+    // Bringing a branch up to date from main does not mark main as done.
+    fs::write(fx.repo.join("m.txt"), "m\n").unwrap();
+    fx.git(&["add", "."]);
+    fx.git(&["commit", "-qm", "main moves"]);
+    let out = fx.ok(&["merge", "main", "--into", "integration"]);
+    assert!(out.contains("Merged main into integration"), "{out}");
+    assert!(!out.contains("is now done"), "{out}");
+    assert!(
+        !fx.meta().contains("[main]\nstate = \"done\""),
+        "{}",
+        fx.meta()
+    );
+
+    let err = fx.fails(&["merge", "feat/y", "--into", "feat/y"]);
+    assert!(err.contains("cannot merge into feat/y"), "{err}");
+    let err = fx.fails(&["merge", "feat/y", "--into", "integration"]);
+    assert!(err.contains("nothing to merge"), "{err}");
+    let err = fx.fails(&["merge", "feat/y", "--style", "rebase"]);
+    assert!(err.contains("unknown merge style"), "{err}");
+}
+
+/// A fake `gh` on `PATH` answering `pr list` from a JSON file.
+fn fake_gh(fx: &Fixture, prs_json: &str) -> String {
+    let bin = fx.base.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(fx.base.join("prs.json"), prs_json).unwrap();
+    let script = bin.join("gh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$1 $2\" = \"pr list\" ]; then cat '{}'; exit 0; fi\necho \"unexpected gh $*\" >&2; exit 1\n",
+            fx.base.join("prs.json").display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+#[test]
+fn prs_from_gh_in_list_show_and_clean() {
+    let fx = Fixture::new().with_identity();
+    let remote = fx.base.join("remote.git");
+    fx.git(&["init", "-q", "--bare", remote.to_str().unwrap()]);
+    fx.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    fx.ok(&["new", "feat/pr"]);
+    let wt = fx.worktree_path("feat-pr");
+    let head = fx.git_in(&wt, &["rev-parse", "HEAD"]).trim().to_owned();
+    let path = fake_gh(
+        &fx,
+        &format!(
+            r#"[{{"number": 31, "title": "Ship it", "url": "https://github.com/o/r/pull/31",
+                 "state": "MERGED", "isDraft": false, "reviewDecision": "APPROVED",
+                 "headRefName": "feat/pr", "headRefOid": "{head}", "isCrossRepository": false,
+                 "statusCheckRollup": []}}]"#
+        ),
+    );
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wt"));
+        cmd.args(args).current_dir(&fx.repo);
+        fx.env(&mut cmd);
+        cmd.env("PATH", &path);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let list = json(&run(&["list", "--json", "--prs"]));
+    let item = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["branch"] == "feat/pr")
+        .unwrap();
+    assert_eq!(item["pr"]["number"], 31);
+    assert_eq!(item["pr"]["state"], "merged");
+    let plain = json(&fx.ok(&["list", "--json"]));
+    assert!(plain[0].get("pr").is_none(), "PRs only with --prs");
+    assert!(run(&["list", "--prs"]).contains("[PR #31 merged]"));
+
+    let show = run(&["show", "feat/pr"]);
+    assert!(
+        show.contains("pr       #31 merged  https://github.com/o/r/pull/31"),
+        "{show}"
+    );
+    assert!(
+        show.contains("suggested state: done (PR #31 merged)"),
+        "{show}"
+    );
+
+    let out = run(&["clean"]);
+    assert!(out.contains("feat/pr  (PR #31 merged)"), "{out}");
+    assert!(!wt.exists());
+}

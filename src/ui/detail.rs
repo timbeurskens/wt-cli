@@ -9,7 +9,8 @@ use unicode_width::UnicodeWidthStr;
 use super::{display_path, theme, truncate, truncate_start};
 use crate::app::{App, ClaudeStatus};
 use crate::claude::{self, ClaudeRun, RunState};
-use crate::git::{FileChange, StatusSummary};
+use crate::git::{CommitInfo, FileChange, StatusSummary};
+use crate::github::{self, Checks, Review};
 use crate::meta::WorktreeMeta;
 use crate::model::{GitSnapshot, Load, Worktree};
 use crate::timefmt;
@@ -130,6 +131,18 @@ fn facts(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Lin
         out.push(field("upstream", upstream_spans(status)));
     }
     out.push(field("status", status_spans(&wt.snapshot)));
+    out.extend(pr_lines(app, wt, meta, width));
+    if let Some(merged) = &meta.merged {
+        let mut spans = vec![
+            Span::raw("into "),
+            Span::styled(merged.into.clone(), theme::branch()),
+            Span::styled(format!(" · {}", timefmt::date(merged.at)), theme::dim()),
+        ];
+        if wt.info.head.as_deref() != Some(merged.head.as_str()) {
+            spans.push(Span::styled("  (new commits since)", theme::warning()));
+        }
+        out.push(field("merged", spans));
+    }
 
     let mut dates = Vec::new();
     if let Some(ts) = meta.created_at {
@@ -145,6 +158,72 @@ fn facts(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Lin
     }
     if !dates.is_empty() {
         out.push(field("meta", dates));
+    }
+    out
+}
+
+/// `pr        #12 open · approved · ✓ checks passed` plus its title and the
+/// suggested state, if any.
+fn pr_lines(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Line<'static>> {
+    let Some(pr) = app.pr_of(wt) else {
+        return match (&app.github.error, wt.info.branch.is_some()) {
+            (Some(e), true) if !app.github.loaded => vec![field(
+                "pr",
+                vec![Span::styled(
+                    truncate(
+                        &format!("couldn't load: {e}"),
+                        width.saturating_sub(LABEL_WIDTH),
+                    )
+                    .into_owned(),
+                    theme::dim(),
+                )],
+            )],
+            _ => Vec::new(),
+        };
+    };
+    let mut spans = vec![
+        Span::styled(
+            format!("#{} ", pr.number),
+            theme::pr(pr.state).add_modifier(ratatui::style::Modifier::BOLD),
+        ),
+        Span::styled(pr.state.label(), theme::pr(pr.state)),
+    ];
+    if let Some(review) = pr.review.filter(|_| pr.state.is_open()) {
+        spans.push(Span::styled(" · ", theme::dim()));
+        let style = match review {
+            Review::Approved => theme::clean(),
+            Review::ChangesRequested => theme::error(),
+            Review::ReviewRequired => theme::warning(),
+        };
+        spans.push(Span::styled(review.label(), style));
+    }
+    if pr.checks != Checks::None && pr.state.is_open() {
+        spans.push(Span::styled(" · ", theme::dim()));
+        spans.push(Span::styled(
+            format!("{} {}", theme::checks_glyph(pr.checks), pr.checks.label()),
+            theme::checks(pr.checks),
+        ));
+    }
+    let mut out = vec![field("pr", spans)];
+    out.push(field(
+        "",
+        vec![Span::raw(
+            truncate(&pr.title, width.saturating_sub(LABEL_WIDTH)).into_owned(),
+        )],
+    ));
+    if let Some(state) = github::suggested_state(pr, meta.state) {
+        out.push(field(
+            "",
+            vec![
+                Span::styled("a ", theme::key()),
+                Span::styled("sets ", theme::dim()),
+                Span::styled(format!("{} {state}", state.icon()), theme::state(state)),
+                Span::styled(
+                    format!(" ({})", github::suggestion_reason(pr)),
+                    theme::dim(),
+                ),
+            ],
+        ));
     }
     out
 }
@@ -296,7 +375,7 @@ fn claude_section(app: &App, wt: &Worktree, width: usize) -> Vec<Line<'static>> 
 }
 
 /// `Claude  ✻ done · 4m 12s · 12 turns · $0.43`.
-fn claude_status_line(app: &App, run: &ClaudeRun) -> Line<'static> {
+pub(super) fn claude_status_line(app: &App, run: &ClaudeRun) -> Line<'static> {
     let mut spans = vec![
         Span::styled("Claude  ", theme::heading()),
         Span::styled(
@@ -404,17 +483,25 @@ fn snapshot_sections(app: &App, wt: &Worktree, width: usize) -> Vec<Line<'static
         out.push(hint("no commits yet"));
     }
     let limit = app.config.recent_commits;
-    for commit in snap.commits.iter().take(limit) {
-        let age = timefmt::relative(app.now, commit.timestamp);
-        let prefix = format!("{} {age:>4}  ", commit.sha);
-        let subject = truncate(&commit.subject, width.saturating_sub(prefix.width())).into_owned();
-        out.push(Line::from(vec![
-            Span::styled(commit.sha.clone(), theme::sha()),
-            Span::styled(format!(" {age:>4}  "), theme::dim()),
-            Span::raw(subject),
-        ]));
-    }
+    out.extend(
+        snap.commits
+            .iter()
+            .take(limit)
+            .map(|c| commit_line(app.now, c, width)),
+    );
     out
+}
+
+/// `sha  age  subject`, the subject cut to fit `width`.
+pub(super) fn commit_line(now: i64, commit: &CommitInfo, width: usize) -> Line<'static> {
+    let age = timefmt::relative(now, commit.timestamp);
+    let prefix = format!("{} {age:>4}  ", commit.sha);
+    let subject = truncate(&commit.subject, width.saturating_sub(prefix.width())).into_owned();
+    Line::from(vec![
+        Span::styled(commit.sha.clone(), theme::sha()),
+        Span::styled(format!(" {age:>4}  "), theme::dim()),
+        Span::raw(subject),
+    ])
 }
 
 /// ` XY path` with coloured status letters; renames show `old → new`.
