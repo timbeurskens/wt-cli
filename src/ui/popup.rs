@@ -10,8 +10,13 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use super::{display_path, hint_line, render_input, theme};
-use crate::app::{App, BINDINGS, ConfirmKind, Input, MetaField, MetaForm, Mode, NewField, NewForm};
+use crate::app::{
+    App, BINDINGS, ClaudeField, ClaudeForm, ConfirmKind, Input, MergeForm, MetaField, MetaForm,
+    Mode, NewField, NewForm,
+};
+use crate::claude::{ClaudeRun, RunState};
 use crate::meta::WorkState;
+use crate::timefmt;
 
 /// Label column width inside forms (after the 2-column focus marker).
 const FORM_LABEL_WIDTH: u16 = 9;
@@ -24,7 +29,11 @@ const HELP_WIDTH: u16 = 64;
 /// the focused text input.
 pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) -> Option<Position> {
     match &app.mode {
-        Mode::Normal | Mode::Filter => None,
+        Mode::Normal | Mode::Filter | Mode::Review(_) => None,
+        Mode::MergeInto(form) => {
+            render_merge_form(frame, area, app, form);
+            None
+        }
         Mode::Help { scroll } => {
             render_help(frame, area, *scroll);
             None
@@ -35,6 +44,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) -> Option<Positio
         }
         Mode::EditMeta(form) => render_meta_form(frame, area, form),
         Mode::NewWorktree(form) => render_new_form(frame, area, app, form),
+        Mode::ClaudePrompt(form) => render_claude_form(frame, area, app, form),
         Mode::Confirm { kind, hint } => {
             render_confirm(frame, area, app, kind, hint.as_deref());
             None
@@ -116,6 +126,27 @@ fn help_lines() -> Vec<Line<'static>> {
         states.push(Span::raw("  "));
     }
     out.push(Line::from(states));
+    out.push(Line::default());
+    out.push(Line::styled("Claude runs", theme::heading()));
+    out.push(Line::from(
+        [
+            RunState::Running,
+            RunState::Succeeded,
+            RunState::Failed,
+            RunState::Stopped,
+        ]
+        .into_iter()
+        .flat_map(|state| {
+            [
+                Span::raw("  "),
+                Span::styled(
+                    format!("{} {}", theme::claude_glyph(state, 0), state.label()),
+                    theme::claude(state),
+                ),
+            ]
+        })
+        .collect::<Vec<_>>(),
+    ));
     out.push(Line::default());
     out.push(Line::styled("Git badges", theme::heading()));
     out.push(Line::from(vec![
@@ -350,22 +381,26 @@ fn form_bottom(action: &'static str) -> Line<'static> {
     line
 }
 
+/// `◀ value ▶` of a choice field cycled with ←/→ (arrows lit when focused).
+fn choice_value(value: Span<'static>, focused: bool) -> Line<'static> {
+    let arrow = if focused { theme::key() } else { theme::dim() };
+    Line::from(vec![
+        Span::styled("◀ ", arrow),
+        value,
+        Span::styled(" ▶", arrow),
+    ])
+}
+
 fn render_meta_form(frame: &mut Frame, area: Rect, form: &MetaForm) -> Option<Position> {
     let focus = form.focus;
     let state_focused = focus == MetaField::State;
-    let arrow = if state_focused {
-        theme::key()
-    } else {
-        theme::dim()
-    };
-    let state_value = Line::from(vec![
-        Span::styled("◀ ", arrow),
+    let state_value = choice_value(
         Span::styled(
             format!("{} {}", form.state.icon(), form.state),
             theme::state(form.state),
         ),
-        Span::styled(" ▶", arrow),
-    ]);
+        state_focused,
+    );
     let rows = [
         Row::Text(Line::default()),
         Row::Input {
@@ -478,6 +513,196 @@ fn new_preview(app: &App, form: &NewForm) -> (Line<'static>, Style) {
     }
 }
 
+// -------------------------------------------------------------- claude ----
+
+fn render_claude_form(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    form: &ClaudeForm,
+) -> Option<Position> {
+    let mut rows = vec![
+        Row::Text(Line::default()),
+        Row::Input {
+            label: "Prompt",
+            input: &form.prompt,
+            focused: form.focus == ClaudeField::Prompt,
+            placeholder: "what should Claude do in this worktree?".to_owned(),
+        },
+    ];
+    if form.session.is_some() {
+        let focused = form.focus == ClaudeField::Session;
+        let choice = if form.continue_session {
+            "continue the last run's session"
+        } else {
+            "new session"
+        };
+        rows.push(Row::Value {
+            label: "Session",
+            value: choice_value(Span::styled(choice, theme::bold()), focused),
+            focused,
+        });
+    }
+    rows.push(Row::Text(Line::default()));
+    let argv = app.config.claude_argv();
+    let path = display_path(&form.path, app.path_ctx.home.as_deref());
+    rows.push(Row::Wrapped(
+        Line::raw(format!(
+            "  → runs `{} -p …` in the background in {path}",
+            shell_words::join(&argv)
+        )),
+        theme::dim(),
+    ));
+    if let Some(previous) = app.claude_of(&form.key) {
+        rows.push(Row::Wrapped(
+            Line::raw(format!(
+                "  replaces the record of the previous run ({})",
+                previous.state.label()
+            )),
+            theme::dim(),
+        ));
+    }
+    if let Some(err) = &form.error {
+        rows.push(Row::Wrapped(
+            Line::raw(format!("  ✗ {err}")),
+            theme::error(),
+        ));
+    }
+    let mut bottom = if form.session.is_some() {
+        hint_line(&[("tab", "session"), ("↵", "run"), ("esc", "cancel")])
+    } else {
+        hint_line(&[("↵", "run"), ("esc", "cancel")])
+    };
+    bottom.spans.push(Span::raw(" "));
+    render_form(
+        frame,
+        area,
+        &format!("Claude · {}", form.title),
+        bottom,
+        &rows,
+    )
+}
+
+/// Rows of the stop-Claude confirmation.
+fn stop_claude_rows(app: &App, name: &str, run: Option<&ClaudeRun>) -> Vec<Row<'static>> {
+    let mut rows = vec![Row::Wrapped(
+        Line::from(vec![
+            Span::raw("Stop the Claude run in "),
+            Span::styled(name.to_owned(), theme::bold()),
+            Span::raw("?"),
+        ]),
+        Style::new(),
+    )];
+    rows.push(Row::Text(Line::default()));
+    if let Some(run) = run {
+        rows.push(Row::Wrapped(
+            Line::from(vec![
+                Span::styled("prompt  ", theme::label()),
+                Span::raw(run.prompt.clone()),
+            ]),
+            Style::new(),
+        ));
+        rows.push(Row::Text(Line::from(vec![
+            Span::styled("running ", theme::label()),
+            Span::raw(timefmt::duration(run.elapsed_secs(app.now))),
+        ])));
+    }
+    rows.push(Row::Wrapped(
+        Line::raw("Claude and every process it started get SIGTERM; edits made so far stay."),
+        theme::dim(),
+    ));
+    rows
+}
+
+// --------------------------------------------------------------- merge ----
+
+fn render_merge_form(frame: &mut Frame, area: Rect, app: &App, form: &MergeForm) {
+    let home = app.path_ctx.home.as_deref();
+    let mut rows: Vec<Row<'_>> = vec![
+        Row::Text(Line::default()),
+        Row::Wrapped(
+            Line::from(vec![
+                Span::raw("Merge "),
+                Span::styled(form.source_branch.clone(), theme::branch()),
+                Span::raw(" into:"),
+            ]),
+            Style::new(),
+        ),
+    ];
+    for (i, target) in form.targets.iter().enumerate() {
+        let mut spans = vec![
+            Span::styled(format!(" {} ", i + 1), theme::dim()),
+            Span::styled(target.branch.clone(), theme::branch()),
+            Span::styled(
+                format!("  {}", display_path(&target.path, home)),
+                theme::dim(),
+            ),
+        ];
+        if target.dirty {
+            spans.push(Span::styled("  uncommitted changes", theme::warning()));
+        }
+        let line = Line::from(spans);
+        rows.push(Row::Text(if i == form.selected {
+            line.style(theme::selected())
+        } else {
+            line
+        }));
+    }
+    rows.push(Row::Text(Line::default()));
+    rows.push(Row::Text(Line::from(vec![
+        Span::styled("style    ", theme::label()),
+        Span::styled(form.style.as_str().to_owned(), theme::bold()),
+        Span::styled(format!("  {}  ", form.style.description()), theme::dim()),
+        Span::styled("s", theme::key()),
+        Span::styled(" changes", theme::dim()),
+    ])));
+    rows.push(Row::Wrapped(
+        Line::from(vec![
+            Span::styled("message  ", theme::label()),
+            Span::raw(crate::merge::commit_message(
+                form.style,
+                &form.source_branch,
+                &form.subject,
+            )),
+        ]),
+        Style::new(),
+    ));
+    if form.changes > 0 {
+        rows.push(Row::Wrapped(
+            Line::raw(format!(
+                "⚠ {} uncommitted change{} in {} will be committed first as \"{}\"",
+                form.changes,
+                if form.changes == 1 { "" } else { "s" },
+                form.source_branch,
+                form.subject
+            )),
+            theme::warning(),
+        ));
+    }
+    rows.push(Row::Wrapped(
+        Line::raw("A conflicting merge is rolled back; the target stays as it was."),
+        theme::dim(),
+    ));
+    if let Some(err) = &form.error {
+        rows.push(Row::Text(Line::default()));
+        rows.push(Row::Wrapped(Line::raw(err.clone()), theme::error()));
+    }
+    rows.push(Row::Text(Line::default()));
+    let mut bottom = hint_line(&[
+        ("j/k", "target"),
+        ("s", "style"),
+        ("↵", "merge"),
+        ("esc", "cancel"),
+    ]);
+    bottom.spans.push(Span::raw(" "));
+    let width = FORM_WIDTH.min(area.width);
+    let height = rows_height(&rows, width.saturating_sub(4)).saturating_add(2);
+    let rect = popup_area(area, width, height);
+    let inner = frame_popup(frame, rect, title("Merge into…"), Some(bottom));
+    let inner = inner.inner(ratatui::layout::Margin::new(1, 0));
+    render_rows(frame, inner, &rows);
+}
+
 // ------------------------------------------------------------- confirm ----
 
 fn checkbox(checked: bool, label: String, key: &'static str) -> Line<'static> {
@@ -507,6 +732,7 @@ fn render_confirm(
     let mut rows: Vec<Row<'_>> = vec![Row::Text(Line::default())];
     let heading = match kind {
         ConfirmKind::Remove {
+            key,
             name,
             path,
             branch,
@@ -547,6 +773,12 @@ fn render_confirm(
                 };
                 rows.push(Row::Text(Line::styled(text, theme::warning())));
             }
+            if app.claude_of(key).is_some_and(ClaudeRun::is_running) {
+                rows.push(Row::Text(Line::styled(
+                    "⚠ Claude is running here and will be stopped",
+                    theme::warning(),
+                )));
+            }
             rows.push(Row::Text(Line::default()));
             rows.push(Row::Text(checkbox(*force, "force".to_owned(), "f")));
             if let Some(b) = branch {
@@ -575,6 +807,98 @@ fn render_confirm(
             rows.push(Row::Wrapped(Line::raw(text), Style::new()));
             "Prune"
         }
+        ConfirmKind::StopClaude { key, name } => {
+            rows.extend(stop_claude_rows(app, name, app.claude_of(key)));
+            "Stop Claude"
+        }
+        ConfirmKind::Publish {
+            name,
+            req,
+            changes,
+            existing,
+            ..
+        } => {
+            rows.push(Row::Wrapped(
+                Line::from(vec![
+                    Span::raw("Publish "),
+                    Span::styled(name.clone(), theme::bold()),
+                    Span::raw("?"),
+                ]),
+                Style::new(),
+            ));
+            rows.push(Row::Text(Line::default()));
+            if *changes > 0 {
+                rows.push(Row::Wrapped(
+                    Line::raw(format!(
+                        "1. commit {changes} uncommitted change{} as \"{}\"",
+                        if *changes == 1 { "" } else { "s" },
+                        req.title
+                    )),
+                    Style::new(),
+                ));
+            } else {
+                rows.push(Row::Text(Line::styled(
+                    "1. nothing to commit",
+                    theme::dim(),
+                )));
+            }
+            rows.push(Row::Wrapped(
+                Line::from(vec![
+                    Span::raw("2. push "),
+                    Span::styled(req.branch.clone(), theme::branch()),
+                ]),
+                Style::new(),
+            ));
+            let pr = if let Some(n) = existing {
+                format!("3. update the open PR #{n}")
+            } else {
+                let base = req
+                    .base
+                    .as_deref()
+                    .map_or_else(String::new, |b| format!(" against {b}"));
+                format!("3. open a PR{base}: \"{}\"", req.title)
+            };
+            rows.push(Row::Wrapped(Line::raw(pr), Style::new()));
+            "Publish"
+        }
+        ConfirmKind::CleanMerged { targets, skipped } => {
+            let n = targets.len();
+            rows.push(Row::Wrapped(
+                Line::raw(format!(
+                    "Remove {n} merged worktree{} and delete {}?",
+                    if n == 1 { "" } else { "s" },
+                    if n == 1 {
+                        "its branch"
+                    } else {
+                        "their branches"
+                    }
+                )),
+                theme::bold(),
+            ));
+            rows.push(Row::Text(Line::default()));
+            for target in targets {
+                rows.push(Row::Text(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(target.branch.clone(), theme::branch()),
+                    Span::styled(format!("  {}", target.reason), theme::dim()),
+                ])));
+            }
+            if !skipped.is_empty() {
+                rows.push(Row::Text(Line::default()));
+                rows.push(Row::Text(Line::styled("Kept:", theme::label())));
+                for (name, why) in skipped {
+                    rows.push(Row::Wrapped(
+                        Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled(name.clone(), theme::branch()),
+                            Span::styled(format!("  {why}"), theme::warning()),
+                        ]),
+                        Style::new(),
+                    ));
+                }
+            }
+            "Clean up merged"
+        }
     };
     if let Some(hint) = hint {
         rows.push(Row::Text(Line::default()));
@@ -598,6 +922,7 @@ mod tests {
 
     use super::*;
     use crate::app::NewForm;
+    use crate::model::WorktreeKey;
     use crate::ui::test_support::{self, screen};
     use crate::ui::{UiState, draw};
 
@@ -789,6 +1114,85 @@ mod tests {
         let s = screen(&app, 100, 30);
         assert!(s.contains("Prune"), "{s}");
         assert!(s.contains("2 vanished worktrees"), "{s}");
+    }
+
+    #[test]
+    fn claude_form_shows_prompt_command_and_session_choice() {
+        let mut app = test_support::app_with_claude();
+        app.mode = find_mode(|m| matches!(m, Mode::ClaudePrompt(f) if f.session.is_none()));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("backend");
+        let mut ui = UiState::default();
+        terminal.draw(|f| draw(f, &app, &mut ui)).expect("draw");
+        let s = test_support::text(terminal.backend().buffer());
+        for needle in [
+            "Claude · feat/login",
+            "Prompt",
+            "what should Claude do",
+            "claude --permission-mode auto -p",
+            "~/repo.worktrees/feat-login",
+            "replaces the record of the previous run (done)",
+            "↵ run",
+        ] {
+            assert!(s.contains(needle), "{needle} in\n{s}");
+        }
+        assert!(
+            !s.contains("Session"),
+            "no session row without a session: {s}"
+        );
+        assert!(
+            !s.contains("tab session"),
+            "no tab hint without a session: {s}"
+        );
+        let pos = terminal.get_cursor_position().expect("cursor");
+        let row = s.lines().nth(usize::from(pos.y)).unwrap_or_default();
+        assert!(row.contains("Prompt"), "cursor on prompt row: {row}");
+
+        app.mode = find_mode(|m| matches!(m, Mode::ClaudePrompt(f) if f.session.is_some()));
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("◀ continue the last run's session ▶"), "{s}");
+        assert!(s.contains("✗ type a prompt for Claude"), "{s}");
+    }
+
+    #[test]
+    fn stop_claude_dialog() {
+        let mut app = test_support::app_with_claude();
+        app.mode = find_mode(|m| {
+            matches!(
+                m,
+                Mode::Confirm {
+                    kind: ConfirmKind::StopClaude { .. },
+                    ..
+                }
+            )
+        });
+        let s = screen(&app, 100, 30);
+        for needle in [
+            "Stop Claude",
+            "Stop the Claude run in spike?",
+            "Make the login flow",
+            "3m 20s",
+            "SIGTERM",
+        ] {
+            assert!(s.contains(needle), "{needle} in\n{s}");
+        }
+    }
+
+    #[test]
+    fn remove_dialog_warns_about_running_claude() {
+        let mut app = test_support::app_with_claude();
+        app.mode = Mode::Confirm {
+            kind: ConfirmKind::Remove {
+                key: WorktreeKey::Linked("spike".into()),
+                name: "spike".into(),
+                path: "/home/u/repo.worktrees/spike".into(),
+                branch: None,
+                dirty: false,
+                force: false,
+                delete_branch: false,
+            },
+            hint: None,
+        };
+        assert!(screen(&app, 100, 30).contains("Claude is running here and will be stopped"));
     }
 
     #[test]

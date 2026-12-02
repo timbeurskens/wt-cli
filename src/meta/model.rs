@@ -148,6 +148,23 @@ pub struct WorktreeMeta {
     /// Unix seconds of the last metadata change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<i64>,
+    /// Set when `wt` merged this worktree's branch into another worktree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged: Option<MergeRecord>,
+}
+
+/// A local merge performed by `wt merge` / the TUI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeRecord {
+    /// Branch the work was merged into.
+    pub into: String,
+    /// Commit of this worktree's branch that was merged. Cleanup deletes the
+    /// branch only while it still points here (a squash merge leaves no
+    /// ancestry for git to check).
+    pub head: String,
+    /// Unix seconds of the merge.
+    pub at: i64,
 }
 
 /// Parse a comma/whitespace separated tag list: trims, drops empties,
@@ -418,6 +435,11 @@ mod tests {
                 pinned: true,
                 created_at: Some(1),
                 updated_at: Some(2),
+                merged: Some(MergeRecord {
+                    into: "main".into(),
+                    head: "abc".into(),
+                    at: 3,
+                }),
             },
         );
         let text = toml::to_string_pretty(&file).unwrap();

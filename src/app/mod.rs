@@ -9,6 +9,7 @@
 pub mod action;
 pub mod form;
 pub mod keymap;
+pub mod review;
 
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
@@ -18,14 +19,19 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 pub use action::{Effect, Msg};
-pub use form::{Input, MetaField, MetaForm, NewField, NewForm};
+pub use form::{ClaudeField, ClaudeForm, Input, MetaField, MetaForm, NewField, NewForm};
 pub use keymap::{Action, BINDINGS, Binding};
+pub use review::{GithubState, MergeForm, MergeTarget, REVIEW_PAGE, ReviewView};
 
+use crate::claude::{self, ClaudeRun, RunState};
 use crate::config::{Config, PathContext, render_worktree_path};
 use crate::fuzzy;
 use crate::git::{NewWorktree, WorktreeInfo, validate_branch_name};
+use crate::merge::CleanTarget;
 use crate::meta::{MetaFile, WorkState, WorktreeMeta, parse_tags};
 use crate::model::{GitSnapshot, Load, Worktree, WorktreeKey};
+use crate::review::PublishRequest;
+use crate::timefmt;
 use form::{edit_input, paste_into};
 
 /// Inline hint shown when confirming removal of a dirty worktree without force.
@@ -35,6 +41,17 @@ pub const DIRTY_HINT: &str = "uncommitted changes — press f to force";
 pub const TOAST_TICKS: u64 = 16;
 /// Rows moved by `PageUp` / `PageDown`.
 pub const PAGE: usize = 10;
+/// Running Claude runs are re-read every this many ticks (~1 s).
+pub const CLAUDE_POLL_TICKS: u64 = 4;
+
+/// Claude state of one worktree as shown in the UI, see [`App::claude_status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeStatus<'a> {
+    /// A run is being started (its record is not read yet).
+    Starting,
+    /// The latest run.
+    Run(&'a ClaudeRun),
+}
 
 /// List ordering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -110,6 +127,24 @@ pub enum ConfirmKind {
     /// `git worktree prune` plus dropping metadata of vanished worktrees.
     /// `orphans` = number of metadata entries that would be dropped.
     Prune { orphans: usize },
+    /// Stop the running Claude run of a worktree.
+    StopClaude { key: WorktreeKey, name: String },
+    /// Commit, push and open a PR for a worktree. `changes` uncommitted
+    /// files get committed; `existing` is the number of an open PR that
+    /// will be reused.
+    Publish {
+        key: WorktreeKey,
+        name: String,
+        req: PublishRequest,
+        changes: usize,
+        existing: Option<u64>,
+    },
+    /// Remove merged worktrees (and branches); `skipped` lists merged ones
+    /// kept back, with the reason.
+    CleanMerged {
+        targets: Vec<CleanTarget>,
+        skipped: Vec<(String, String)>,
+    },
 }
 
 /// Interaction mode. Exactly one is active.
@@ -131,6 +166,13 @@ pub enum Mode {
     },
     EditMeta(MetaForm),
     NewWorktree(NewForm),
+    /// Prompt for a headless Claude run in one worktree.
+    ClaudePrompt(ClaudeForm),
+    /// Review queue: a finished Claude run's diff, with accept / follow-up /
+    /// dismiss / discard actions.
+    Review(ReviewView),
+    /// Choose a target worktree and merge style.
+    MergeInto(MergeForm),
     /// `hint` is an inline message (e.g. "worktree is dirty — press f").
     Confirm {
         kind: ConfirmKind,
@@ -148,10 +190,17 @@ pub struct AppInit {
     pub default_base: Option<String>,
     pub meta: MetaFile,
     pub now: i64,
+    /// The repository has a remote (accept publishes a PR instead of
+    /// merging locally; PRs are fetched).
+    pub has_remote: bool,
 }
 
 /// Complete UI state.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent UI flags, not a state machine"
+)]
 pub struct App {
     pub repo_name: String,
     pub path_ctx: PathContext,
@@ -188,6 +237,24 @@ pub struct App {
     pub exit_path: Option<PathBuf>,
     /// Key of a just-created worktree to select once it appears in a list.
     pending_select: Option<WorktreeKey>,
+    /// Latest Claude run per worktree (absent: none).
+    pub claude: HashMap<WorktreeKey, ClaudeRun>,
+    /// Per-worktree Claude epoch, bumped by every start/stop/dismiss so that
+    /// reads requested before the change are recognised as stale.
+    claude_epochs: HashMap<WorktreeKey, u64>,
+    /// Worktrees with a Claude read in flight (not re-requested meanwhile).
+    claude_inflight: HashSet<WorktreeKey>,
+    /// Worktrees whose Claude run is being started (other Claude actions
+    /// and reads wait for `Msg::ClaudeStarted`).
+    claude_starting: HashSet<WorktreeKey>,
+    /// Pull requests fetched with `gh`.
+    pub github: GithubState,
+    /// See [`AppInit::has_remote`].
+    pub has_remote: bool,
+    /// The modal / operation in progress was started from the review queue
+    /// at this worktree; the queue re-opens once it is over (see
+    /// [`App::return_to_review`]).
+    review_origin: Option<WorktreeKey>,
 }
 
 impl App {
@@ -218,12 +285,22 @@ impl App {
             should_quit: false,
             exit_path: None,
             pending_select: None,
+            claude: HashMap::new(),
+            claude_epochs: HashMap::new(),
+            claude_inflight: HashSet::new(),
+            claude_starting: HashSet::new(),
+            github: GithubState::default(),
+            has_remote: init.has_remote,
+            review_origin: None,
         }
     }
 
-    /// Effects to run once at startup: `[ListWorktrees, LoadBranches]`.
-    pub fn startup_effects(&self) -> Vec<Effect> {
-        vec![Effect::ListWorktrees, Effect::LoadBranches]
+    /// Effects to run once at startup: `[ListWorktrees, LoadBranches]`,
+    /// plus `LoadPrs` when PRs are enabled and there is a remote.
+    pub fn startup_effects(&mut self) -> Vec<Effect> {
+        let mut effects = vec![Effect::ListWorktrees, Effect::LoadBranches];
+        effects.extend(self.load_prs(false));
+        effects
     }
 
     /// Dispatch a key according to `self.mode`. Ctrl-c always quits.
@@ -237,7 +314,7 @@ impl App {
         }
         // Each mode handler owns the mode value and puts back whatever mode
         // should follow (Normal unless it re-assigns `self.mode`).
-        match std::mem::take(&mut self.mode) {
+        let mut effects = match std::mem::take(&mut self.mode) {
             Mode::Normal => keymap::action_for(key)
                 .map(|a| self.perform(a))
                 .unwrap_or_default(),
@@ -252,8 +329,13 @@ impl App {
             Mode::StatePicker { selected } => self.key_state_picker(key, selected),
             Mode::EditMeta(form) => self.key_meta_form(key, form),
             Mode::NewWorktree(form) => self.key_new_form(key, form),
+            Mode::ClaudePrompt(form) => self.key_claude_form(key, form),
+            Mode::Review(view) => self.key_review(key, view),
+            Mode::MergeInto(form) => self.key_merge_form(key, form),
             Mode::Confirm { kind, hint } => self.key_confirm(key, kind, hint),
-        }
+        };
+        effects.extend(self.return_to_review());
+        effects
     }
 
     /// Bracketed paste: insert into the focused text input, if any.
@@ -276,7 +358,18 @@ impl App {
                     self.update_suggestions(form);
                 }
             }
-            Mode::Normal | Mode::Help { .. } | Mode::StatePicker { .. } | Mode::Confirm { .. } => {}
+            Mode::ClaudePrompt(form) => {
+                if form.focus == ClaudeField::Prompt {
+                    paste_into(&mut form.prompt, text);
+                    form.error = None;
+                }
+            }
+            Mode::Normal
+            | Mode::Help { .. }
+            | Mode::StatePicker { .. }
+            | Mode::Confirm { .. }
+            | Mode::Review(_)
+            | Mode::MergeInto(_) => {}
         }
         self.mode = mode;
         Vec::new()
@@ -297,13 +390,18 @@ impl App {
     /// - `Tick`: update `now`/`tick`, expire toasts, and emit `ListWorktrees`
     ///   when `refresh_interval_secs > 0`, not `loading`, not `busy`, and the
     ///   interval elapsed since `last_refresh`.
-    /// - Errors → error toast (and clear `busy`).
+    /// - Errors → error toast (a finished mutation also clears `busy`).
     ///
     /// Additionally `Removed` (either outcome) also emits `LoadBranches`
     /// (the branch may have been deleted), and `FocusGained` re-lists unless
     /// a re-list or mutation is already in flight.
+    ///
+    /// Claude: `Worktrees(Ok)` also emits `LoadClaude` for every worktree and
+    /// `Tick` re-reads running runs every [`CLAUDE_POLL_TICKS`]; `Claude`
+    /// results are applied only if their epoch is current, and a run seen
+    /// to finish raises a toast.
     pub fn handle_msg(&mut self, msg: Msg) -> Vec<Effect> {
-        match msg {
+        let mut effects = match msg {
             Msg::Worktrees(Ok(list)) => self.apply_worktrees(list),
             Msg::Worktrees(Err(e)) => {
                 self.loading = false;
@@ -346,6 +444,25 @@ impl App {
                 self.error(format!("Reading metadata failed: {e}"));
                 Vec::new()
             }
+            Msg::Claude { key, epoch, result } => self.apply_claude(key, epoch, result),
+            Msg::ClaudeStarted { key, result } => self.apply_claude_started(key, result),
+            Msg::ClaudeExited { key } => self.load_claude([key]).into_iter().collect(),
+            Msg::Prs(result) => {
+                self.apply_prs(result);
+                Vec::new()
+            }
+            Msg::Diff { key, path, result } => {
+                self.apply_diff(&key, &path, result);
+                Vec::new()
+            }
+            Msg::Merged {
+                key,
+                target,
+                target_branch,
+                result,
+            } => self.apply_merged(&key, &target, &target_branch, result),
+            Msg::Published { key, result } => self.apply_published(&key, result),
+            Msg::Cleaned { removed, failed } => self.apply_cleaned(&removed, &failed),
             Msg::Tick { now } => self.apply_tick(now),
             Msg::FocusGained => {
                 if self.loading || self.busy.is_some() {
@@ -354,7 +471,9 @@ impl App {
                     self.refresh(false)
                 }
             }
-        }
+        };
+        effects.extend(self.return_to_review());
+        effects
     }
 
     /// Currently selected worktree, if any.
@@ -369,6 +488,36 @@ impl App {
         self.meta
             .get(key)
             .map_or_else(|| Cow::Owned(WorktreeMeta::default()), Cow::Borrowed)
+    }
+
+    /// Latest Claude run of `key`, if any.
+    pub fn claude_of(&self, key: &WorktreeKey) -> Option<&ClaudeRun> {
+        self.claude.get(key)
+    }
+
+    /// Whether a Claude run is being started in `key`.
+    pub fn claude_starting(&self, key: &WorktreeKey) -> bool {
+        self.claude_starting.contains(key)
+    }
+
+    /// What to show for Claude in `key`: a start in progress hides the
+    /// previous run; `None` without either.
+    pub fn claude_status(&self, key: &WorktreeKey) -> Option<ClaudeStatus<'_>> {
+        if self.claude_starting(key) {
+            Some(ClaudeStatus::Starting)
+        } else {
+            self.claude_of(key).map(ClaudeStatus::Run)
+        }
+    }
+
+    /// Number of worktrees where Claude is starting or running.
+    pub fn claude_active(&self) -> usize {
+        let running = self
+            .claude
+            .iter()
+            .filter(|(k, r)| r.is_running() && !self.claude_starting.contains(*k))
+            .count();
+        running + self.claude_starting.len()
     }
 
     /// Number of worktrees per state, indexed like `WorkState::ALL`
@@ -535,8 +684,10 @@ impl App {
         self.toast(ToastLevel::Success, text);
     }
 
+    /// Error toast. Leaves `busy` alone: the handlers that finish a mutation
+    /// (`apply_created`, `apply_removed`, `apply_op_result`) clear it, and
+    /// unrelated errors (e.g. a Claude read) must not.
     fn error(&mut self, text: impl Into<String>) {
-        self.busy = None;
         self.toast(ToastLevel::Error, text);
     }
 
@@ -559,7 +710,11 @@ impl App {
                     self.rebuild_view();
                 }
             }
-            Action::Refresh => return self.refresh(true),
+            Action::Refresh => {
+                let mut effects = self.refresh(true);
+                effects.extend(self.load_prs(true));
+                return effects;
+            }
             Action::CycleSort => {
                 self.sort = self.sort.next();
                 self.rebuild_view();
@@ -601,6 +756,13 @@ impl App {
             Action::CopyPath => return self.copy_path(),
             Action::OpenLink => return self.open_link(),
             Action::Prune => self.open_prune(),
+            Action::RunClaude => self.open_claude_form(),
+            Action::OpenClaude => return self.open_claude(),
+            Action::StopClaude => return self.stop_claude(),
+            Action::Review => return self.open_review(),
+            Action::MergeInto => return self.merge_selected(),
+            Action::CleanMerged => self.open_clean_merged(),
+            Action::ApplyPrState => return self.apply_pr_state(),
         }
         Vec::new()
     }
@@ -709,7 +871,16 @@ impl App {
     }
 
     fn open_remove(&mut self) {
-        let Some(wt) = self.selected() else { return };
+        if let Some(key) = self.selected_key() {
+            self.open_remove_for(&key);
+        }
+    }
+
+    /// Confirm dialog for removing `key` (refused for the main worktree).
+    fn open_remove_for(&mut self, key: &WorktreeKey) {
+        let Some(wt) = self.worktree(key) else {
+            return;
+        };
         if wt.info.is_main {
             self.error("The main worktree cannot be removed");
             return;
@@ -758,7 +929,16 @@ impl App {
         let Some(key) = self.selected_key() else {
             return Vec::new();
         };
-        let link = self.meta_of(&key).link.as_deref().and_then(non_empty);
+        let link = self
+            .meta_of(&key)
+            .link
+            .as_deref()
+            .and_then(non_empty)
+            .or_else(|| {
+                self.selected()
+                    .and_then(|wt| self.pr_of(wt))
+                    .map(|pr| pr.url.clone())
+            });
         if let Some(url) = link {
             vec![Effect::OpenUrl(url)]
         } else {
@@ -794,6 +974,247 @@ impl App {
             kind: ConfirmKind::Prune { orphans },
             hint: None,
         };
+    }
+
+    // -------------------------------------------------------------- claude
+
+    fn worktree(&self, key: &WorktreeKey) -> Option<&Worktree> {
+        self.worktrees.iter().find(|w| &w.info.key == key)
+    }
+
+    fn name_of(&self, key: &WorktreeKey) -> String {
+        self.worktree(key)
+            .map_or_else(|| key.to_string(), Worktree::display_name)
+    }
+
+    fn claude_epoch(&self, key: &WorktreeKey) -> u64 {
+        self.claude_epochs.get(key).copied().unwrap_or(0)
+    }
+
+    fn bump_claude_epoch(&mut self, key: &WorktreeKey) -> u64 {
+        let epoch = self.claude_epochs.entry(key.clone()).or_insert(0);
+        *epoch += 1;
+        *epoch
+    }
+
+    /// `LoadClaude` for `keys`, skipping reads already in flight and runs
+    /// being started (their state arrives with `Msg::ClaudeStarted`).
+    fn load_claude(&mut self, keys: impl IntoIterator<Item = WorktreeKey>) -> Option<Effect> {
+        let mut jobs = Vec::new();
+        for key in keys {
+            if self.claude_starting.contains(&key) || !self.claude_inflight.insert(key.clone()) {
+                continue;
+            }
+            let epoch = self.claude_epoch(&key);
+            jobs.push((key, epoch));
+        }
+        (!jobs.is_empty()).then_some(Effect::LoadClaude(jobs))
+    }
+
+    /// Info toast if Claude is being started in `key`; returns whether it is.
+    fn refuse_while_starting(&mut self, key: &WorktreeKey, name: &str) -> bool {
+        let starting = self.claude_starting(key);
+        if starting {
+            self.info(format!("Claude is starting in {name}…"));
+        }
+        starting
+    }
+
+    /// Selected worktree's key, name, path and last Claude session if a new
+    /// Claude session can start there: it has a checkout and no run is
+    /// starting or running. Otherwise a toast (`running` words the one for
+    /// a running run) and `None`.
+    fn idle_claude_target(
+        &mut self,
+        running: fn(&str) -> String,
+    ) -> Option<(WorktreeKey, String, PathBuf, Option<String>)> {
+        let wt = self.selected()?;
+        let (key, name, path) = (wt.info.key.clone(), wt.display_name(), wt.info.path.clone());
+        if !wt.info.has_checkout() {
+            self.error(format!("{name}: there is no checkout to run Claude in"));
+            return None;
+        }
+        if self.refuse_while_starting(&key, &name) {
+            return None;
+        }
+        let run = self.claude_of(&key);
+        if run.is_some_and(ClaudeRun::is_running) {
+            self.error(running(&name));
+            return None;
+        }
+        let session = run.and_then(|r| r.session_id.clone());
+        Some((key, name, path, session))
+    }
+
+    fn open_claude_form(&mut self) {
+        if let Some((key, name, path, session)) = self.idle_claude_target(|name| {
+            format!("Claude is already running in {name} — press x to stop it")
+        }) {
+            self.mode = Mode::ClaudePrompt(ClaudeForm::new(key, name, path, session));
+        }
+    }
+
+    fn open_claude(&mut self) -> Vec<Effect> {
+        self.idle_claude_target(|name| {
+            format!("Claude is still running in {name} — wait for it or press x to stop it")
+        })
+        .map(|(_, _, path, session)| Effect::OpenClaude { path, session })
+        .into_iter()
+        .collect()
+    }
+
+    fn stop_claude(&mut self) -> Vec<Effect> {
+        let Some(wt) = self.selected() else {
+            return Vec::new();
+        };
+        let (key, name) = (wt.info.key.clone(), wt.display_name());
+        if self.refuse_while_starting(&key, &name) {
+            return Vec::new();
+        }
+        match self.claude_of(&key) {
+            None => {
+                self.info(format!("No Claude run in {name} — press c to start one"));
+                Vec::new()
+            }
+            Some(run) if run.is_running() => {
+                self.mode = Mode::Confirm {
+                    kind: ConfirmKind::StopClaude { key, name },
+                    hint: None,
+                };
+                Vec::new()
+            }
+            Some(_) => {
+                self.info(format!("Dismissed the Claude run in {name}"));
+                self.dismiss_run(&key).into_iter().collect()
+            }
+        }
+    }
+
+    fn key_claude_form(&mut self, key: KeyEvent, mut form: ClaudeForm) -> Vec<Effect> {
+        let on_session = form.focus == ClaudeField::Session;
+        match key.code {
+            KeyCode::Esc => return Vec::new(),
+            KeyCode::Enter => return self.submit_claude(form),
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Down | KeyCode::Up => form.toggle_focus(),
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if on_session => {
+                form.continue_session = !form.continue_session;
+            }
+            _ if on_session => {}
+            _ => {
+                if edit_input(&mut form.prompt, key) {
+                    form.error = None;
+                }
+            }
+        }
+        self.mode = Mode::ClaudePrompt(form);
+        Vec::new()
+    }
+
+    fn submit_claude(&mut self, mut form: ClaudeForm) -> Vec<Effect> {
+        let prompt = form.prompt.value().trim().to_owned();
+        if prompt.is_empty() {
+            form.error = Some("type a prompt for Claude".to_owned());
+            self.mode = Mode::ClaudePrompt(form);
+            return Vec::new();
+        }
+        let resume = form.resume();
+        let ClaudeForm {
+            key, title, path, ..
+        } = form;
+        self.bump_claude_epoch(&key);
+        self.claude_starting.insert(key.clone());
+        self.info(format!("Starting Claude in {title}…"));
+        vec![Effect::StartClaude {
+            key,
+            path,
+            prompt,
+            resume,
+        }]
+    }
+
+    /// Apply a Claude read. A run seen to finish raises a toast and
+    /// re-loads that worktree's git snapshot (Claude probably edited files).
+    fn apply_claude(
+        &mut self,
+        key: WorktreeKey,
+        epoch: u64,
+        result: Result<Option<ClaudeRun>, String>,
+    ) -> Vec<Effect> {
+        self.claude_inflight.remove(&key);
+        if epoch != self.claude_epoch(&key) || self.claude_starting.contains(&key) {
+            return Vec::new();
+        }
+        let mut effects = Vec::new();
+        match result {
+            Ok(Some(run)) => {
+                let was_running = self.claude.get(&key).is_some_and(ClaudeRun::is_running);
+                if was_running && run.state.is_finished() {
+                    self.notify_claude_end(&key, &run);
+                    if let Some(wt) = self
+                        .worktrees
+                        .iter()
+                        .find(|w| w.info.key == key && w.info.has_checkout())
+                    {
+                        effects.push(Effect::LoadSnapshots(vec![(
+                            key.clone(),
+                            wt.info.path.clone(),
+                        )]));
+                    }
+                }
+                self.claude.insert(key, run);
+            }
+            Ok(None) => {
+                self.claude.remove(&key);
+            }
+            Err(e) => {
+                let name = self.name_of(&key);
+                self.error(format!("Reading the Claude run in {name} failed: {e}"));
+            }
+        }
+        effects
+    }
+
+    fn notify_claude_end(&mut self, key: &WorktreeKey, run: &ClaudeRun) {
+        let name = self.name_of(key);
+        let took = timefmt::duration(run.elapsed_secs(self.now));
+        match run.state {
+            RunState::Succeeded => self.success(format!("Claude finished in {name} ({took})")),
+            RunState::Failed => {
+                let reason = run
+                    .result
+                    .as_deref()
+                    .map(claude::first_line)
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| "see the details pane".to_owned());
+                self.error(format!("Claude failed in {name}: {reason}"));
+            }
+            RunState::Stopped => self.info(format!("Claude stopped in {name}")),
+            RunState::Interrupted => {
+                self.error(format!("The Claude run in {name} was interrupted"));
+            }
+            RunState::Running => {}
+        }
+    }
+
+    fn apply_claude_started(
+        &mut self,
+        key: WorktreeKey,
+        result: Result<ClaudeRun, String>,
+    ) -> Vec<Effect> {
+        self.claude_starting.remove(&key);
+        let name = self.name_of(&key);
+        match result {
+            Ok(run) => {
+                self.claude.insert(key, run);
+                self.success(format!("Claude is working in {name}"));
+                Vec::new()
+            }
+            Err(e) => {
+                self.error(format!("Starting Claude in {name} failed: {e}"));
+                // The previous run may have been cleared: resync.
+                self.load_claude([key]).into_iter().collect()
+            }
+        }
     }
 
     // ---------------------------------------------------------- other modes
@@ -1024,6 +1445,15 @@ impl App {
                     }];
                 }
                 ConfirmKind::Prune { .. } => return self.confirm_prune(),
+                ConfirmKind::StopClaude { key, .. } => {
+                    let epoch = self.bump_claude_epoch(&key);
+                    return vec![Effect::StopClaude { key, epoch }];
+                }
+                ConfirmKind::Publish { key, name, req, .. } => {
+                    self.busy = Some(format!("Publishing {name}…"));
+                    return vec![Effect::Publish { key, req }];
+                }
+                ConfirmKind::CleanMerged { targets, .. } => return self.confirm_clean(targets),
             },
             KeyCode::Char('f') => {
                 if let ConfirmKind::Remove { force, .. } = &mut kind {
@@ -1086,14 +1516,17 @@ impl App {
         let jobs: Vec<(WorktreeKey, PathBuf)> = self
             .worktrees
             .iter()
-            .filter(|w| !w.info.is_bare && w.info.prunable.is_none())
+            .filter(|w| w.info.has_checkout())
             .map(|w| (w.info.key.clone(), w.info.path.clone()))
             .collect();
-        if jobs.is_empty() {
-            Vec::new()
-        } else {
-            vec![Effect::LoadSnapshots(jobs)]
+        let mut effects = Vec::new();
+        if !jobs.is_empty() {
+            effects.push(Effect::LoadSnapshots(jobs));
         }
+        let listed: Vec<WorktreeKey> = self.worktrees.iter().map(|w| w.info.key.clone()).collect();
+        self.claude.retain(|k, _| listed.contains(k));
+        effects.extend(self.load_claude(listed));
+        effects
     }
 
     fn apply_snapshot(
@@ -1150,6 +1583,7 @@ impl App {
         match result {
             Ok(()) => {
                 self.meta.remove(key);
+                self.claude.remove(key);
                 self.success(format!("Removed {name}"));
                 let mut effects = vec![Effect::SaveMeta(self.meta.clone())];
                 effects.extend(self.refresh(true));
@@ -1171,7 +1605,8 @@ impl App {
     ) -> Vec<Effect> {
         self.busy = None;
         match result {
-            Ok(()) if label == "shell" => {}
+            // Success is self-evident: the user just left the program.
+            Ok(()) if label == "shell" || label == "claude" => {}
             Ok(()) => self.success(format!("Done: {label}")),
             Err(e) => self.error(format!("{label} failed: {e}")),
         }
@@ -1216,7 +1651,19 @@ impl App {
             && !self.loading
             && self.busy.is_none()
             && now.saturating_sub(self.last_refresh) >= i64::try_from(interval).unwrap_or(i64::MAX);
-        if due { self.refresh(false) } else { Vec::new() }
+        let mut effects = if due { self.refresh(false) } else { Vec::new() };
+        if self.tick % CLAUDE_POLL_TICKS == 0 {
+            let mut running: Vec<WorktreeKey> = self
+                .claude
+                .iter()
+                .filter(|(_, r)| r.is_running())
+                .map(|(k, _)| k.clone())
+                .collect();
+            running.sort();
+            effects.extend(self.load_claude(running));
+        }
+        effects.extend(self.pr_tick());
+        effects
     }
 }
 
@@ -1311,6 +1758,7 @@ mod tests {
             default_base: Some("main".into()),
             meta: MetaFile::default(),
             now: 1_000,
+            has_remote: false,
         })
     }
 
@@ -1473,7 +1921,7 @@ mod tests {
 
     #[test]
     fn new_app_defaults() {
-        let app = new_app();
+        let mut app = new_app();
         assert!(app.loading);
         assert!(!app.hide_done);
         assert!(matches!(app.mode, Mode::Normal));
@@ -1496,6 +1944,7 @@ mod tests {
             default_base: None,
             meta: MetaFile::default(),
             now: 0,
+            has_remote: false,
         });
         assert!(app.hide_done);
     }
@@ -1649,7 +2098,14 @@ mod tests {
         assert!(!app.loading);
         assert_eq!(
             fx,
-            vec![Effect::LoadSnapshots(vec![(lkey("a"), lpath("a"))])]
+            vec![
+                Effect::LoadSnapshots(vec![(lkey("a"), lpath("a"))]),
+                Effect::LoadClaude(vec![
+                    (WorktreeKey::Main, 0),
+                    (lkey("a"), 0),
+                    (lkey("gone"), 0)
+                ]),
+            ]
         );
         assert_eq!(app.worktrees.len(), 3);
         assert!(app.worktrees.iter().all(|w| w.snapshot == Load::Pending));
@@ -2858,5 +3314,791 @@ mod tests {
             app.handle_msg(Msg::FocusGained),
             vec![Effect::ListWorktrees]
         );
+    }
+
+    // ------------------------------------------------------------ claude
+
+    fn crun(state: RunState) -> ClaudeRun {
+        ClaudeRun {
+            prompt: "fix the tests".into(),
+            started_at: 900,
+            pid: Some(4242),
+            resumed: None,
+            state,
+            exit_code: state.is_finished().then_some(0),
+            finished_at: state.is_finished().then_some(990),
+            session_id: Some("sess-1".into()),
+            activity: Some("Edit src/a.rs".into()),
+            result: state.is_finished().then(|| "All green.".to_owned()),
+            turns: Some(3),
+            cost_micros: Some(120_000),
+            duration_ms: Some(90_000),
+            permission_denials: 0,
+        }
+    }
+
+    /// Feed a Claude read result for `key` at its current epoch.
+    fn give_claude(app: &mut App, key: &WorktreeKey, run: Option<ClaudeRun>) {
+        let epoch = app.claude_epoch(key);
+        app.handle_msg(Msg::Claude {
+            key: key.clone(),
+            epoch,
+            result: Ok(run),
+        });
+    }
+
+    fn tick(app: &mut App) -> Vec<Effect> {
+        let now = app.now + 1;
+        app.handle_msg(Msg::Tick { now })
+    }
+
+    #[test]
+    fn c_opens_prompt_form_and_enter_starts_run() {
+        let mut app = app_with(&["a"]);
+        give_claude(&mut app, &WorktreeKey::Main, None);
+        give_claude(&mut app, &lkey("a"), None);
+        select(&mut app, "a");
+        assert_empty(&ch(&mut app, 'c'));
+        let Mode::ClaudePrompt(form) = &app.mode else {
+            panic!("expected prompt form, got {:?}", app.mode)
+        };
+        assert_eq!(form.key, lkey("a"));
+        assert_eq!(form.path, lpath("a"));
+        assert_eq!(form.session, None);
+
+        // Empty prompt is refused inline.
+        assert_empty(&press(&mut app, KeyCode::Enter));
+        let Mode::ClaudePrompt(form) = &app.mode else {
+            panic!("form stays open")
+        };
+        assert!(form.error.is_some());
+
+        type_str(&mut app, "make it fast");
+        app.handle_paste(" and\nsafe");
+        let fx = press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            fx,
+            vec![Effect::StartClaude {
+                key: lkey("a"),
+                path: lpath("a"),
+                prompt: "make it fast and safe".into(),
+                resume: None,
+            }]
+        );
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.claude_starting(&lkey("a")));
+        assert_eq!(app.claude_active(), 1);
+
+        // While starting: other Claude actions and reads wait.
+        assert_empty(&ch(&mut app, 'c'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_empty(&ch(&mut app, 'x'));
+        assert_empty(&ch(&mut app, 'C'));
+        let fx = app.handle_msg(Msg::Worktrees(Ok(infos(&["a"]))));
+        assert!(
+            fx.contains(&Effect::LoadClaude(vec![(WorktreeKey::Main, 0)])),
+            "only the main worktree is re-read: {fx:?}"
+        );
+
+        app.handle_msg(Msg::ClaudeStarted {
+            key: lkey("a"),
+            result: Ok(crun(RunState::Running)),
+        });
+        assert!(!app.claude_starting(&lkey("a")));
+        assert!(app.claude_of(&lkey("a")).is_some_and(ClaudeRun::is_running));
+        assert_eq!(app.claude_active(), 1);
+        assert_eq!(toast_level(&app), Some(ToastLevel::Success));
+    }
+
+    #[test]
+    fn prompt_form_session_toggle_resumes() {
+        let mut app = app_with(&["a"]);
+        select(&mut app, "a");
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Succeeded)));
+        ch(&mut app, 'c');
+        type_str(&mut app, "now add docs");
+        press(&mut app, KeyCode::Tab);
+        // Space toggles the session choice instead of typing.
+        ch(&mut app, ' ');
+        let Mode::ClaudePrompt(form) = &app.mode else {
+            panic!("form open")
+        };
+        assert_eq!(form.focus, ClaudeField::Session);
+        assert!(form.continue_session);
+        assert_eq!(form.prompt.value(), "now add docs");
+        let fx = press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&fx[..], [Effect::StartClaude { resume: Some(id), .. }] if id == "sess-1"),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn esc_cancels_prompt_form() {
+        let mut app = app_with(&["a"]);
+        ch(&mut app, 'c');
+        type_str(&mut app, "x");
+        assert_empty(&press(&mut app, KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.claude_active(), 0);
+    }
+
+    #[test]
+    fn running_run_blocks_new_prompt_and_x_confirms_stop() {
+        let mut app = app_with(&["a"]);
+        select(&mut app, "a");
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Running)));
+        assert_empty(&ch(&mut app, 'c'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(toast_level(&app), Some(ToastLevel::Error));
+        assert_empty(&ch(&mut app, 'C'));
+        assert!(toast_text(&app).contains("still running"));
+
+        assert_empty(&ch(&mut app, 'x'));
+        assert!(matches!(
+            app.mode,
+            Mode::Confirm {
+                kind: ConfirmKind::StopClaude { .. },
+                ..
+            }
+        ));
+        let fx = ch(&mut app, 'y');
+        let [Effect::StopClaude { key, epoch }] = &fx[..] else {
+            panic!("{fx:?}")
+        };
+        assert_eq!(key, &lkey("a"));
+        // The stop result (current epoch) lands and notifies.
+        app.handle_msg(Msg::Claude {
+            key: lkey("a"),
+            epoch: *epoch,
+            result: Ok(Some(crun(RunState::Stopped))),
+        });
+        assert_eq!(
+            app.claude_of(&lkey("a")).map(|r| r.state),
+            Some(RunState::Stopped)
+        );
+        assert!(toast_text(&app).contains("stopped"), "{}", toast_text(&app));
+    }
+
+    #[test]
+    fn x_dismisses_finished_run_and_reports_missing_run() {
+        let mut app = app_with(&["a"]);
+        select(&mut app, "a");
+        assert_empty(&ch(&mut app, 'x'));
+        assert!(toast_text(&app).contains("No Claude run"));
+
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Failed)));
+        let fx = ch(&mut app, 'x');
+        let [Effect::DismissClaude { key, epoch }] = &fx[..] else {
+            panic!("{fx:?}")
+        };
+        assert_eq!((key, *epoch), (&lkey("a"), 1));
+        assert!(app.claude_of(&lkey("a")).is_none());
+    }
+
+    #[test]
+    fn stale_reads_are_ignored() {
+        let mut app = app_with(&["a"]);
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Succeeded)));
+        select(&mut app, "a");
+        // Dismiss bumps the epoch; a read requested before must not
+        // resurrect the run.
+        ch(&mut app, 'x');
+        app.handle_msg(Msg::Claude {
+            key: lkey("a"),
+            epoch: 0,
+            result: Ok(Some(crun(RunState::Succeeded))),
+        });
+        assert!(app.claude_of(&lkey("a")).is_none());
+    }
+
+    #[test]
+    fn tick_polls_only_running_runs_without_duplicates() {
+        let mut app = app_with(&["a", "b"]);
+        // Clear the reads requested by the initial listing.
+        for key in [WorktreeKey::Main, lkey("a"), lkey("b")] {
+            give_claude(&mut app, &key, None);
+        }
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Running)));
+        give_claude(&mut app, &lkey("b"), Some(crun(RunState::Succeeded)));
+        let mut polls = Vec::new();
+        for _ in 0..CLAUDE_POLL_TICKS * 2 {
+            polls.extend(
+                tick(&mut app)
+                    .into_iter()
+                    .filter(|e| matches!(e, Effect::LoadClaude(_))),
+            );
+        }
+        // The first poll is still in flight at the second poll time.
+        assert_eq!(polls, vec![Effect::LoadClaude(vec![(lkey("a"), 0)])]);
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Running)));
+        let mut again = Vec::new();
+        for _ in 0..CLAUDE_POLL_TICKS {
+            again.extend(tick(&mut app));
+        }
+        assert!(again.contains(&Effect::LoadClaude(vec![(lkey("a"), 0)])));
+    }
+
+    #[test]
+    fn finishing_run_raises_toast_by_outcome() {
+        for (state, level, needle) in [
+            (RunState::Succeeded, ToastLevel::Success, "finished"),
+            (RunState::Failed, ToastLevel::Error, "All green."),
+            (RunState::Interrupted, ToastLevel::Error, "interrupted"),
+        ] {
+            let mut app = app_with(&["a"]);
+            give_claude(&mut app, &lkey("a"), Some(crun(RunState::Running)));
+            app.toast = None;
+            give_claude(&mut app, &lkey("a"), Some(crun(state)));
+            assert_eq!(toast_level(&app), Some(level), "{state:?}");
+            assert!(toast_text(&app).contains(needle), "{}", toast_text(&app));
+        }
+        // Finishing re-reads the worktree's git status.
+        let mut app = app_with(&["a"]);
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Running)));
+        let epoch = app.claude_epoch(&lkey("a"));
+        let fx = app.handle_msg(Msg::Claude {
+            key: lkey("a"),
+            epoch,
+            result: Ok(Some(crun(RunState::Succeeded))),
+        });
+        assert_eq!(
+            fx,
+            vec![Effect::LoadSnapshots(vec![(lkey("a"), lpath("a"))])]
+        );
+        // A run that was already finished when first seen stays quiet.
+        let mut app = app_with(&["a"]);
+        app.toast = None;
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Succeeded)));
+        assert_eq!(app.toast, None);
+    }
+
+    #[test]
+    fn claude_errors_do_not_clear_busy() {
+        let mut app = app_with(&["a"]);
+        app.busy = Some("Creating x…".into());
+        app.handle_msg(Msg::Claude {
+            key: lkey("a"),
+            epoch: 0,
+            result: Err("bad record".into()),
+        });
+        assert_eq!(app.busy.as_deref(), Some("Creating x…"));
+        assert_eq!(toast_level(&app), Some(ToastLevel::Error));
+    }
+
+    #[test]
+    fn failed_start_toasts_and_resyncs() {
+        let mut app = app_with(&["a"]);
+        give_claude(&mut app, &lkey("a"), None);
+        select(&mut app, "a");
+        ch(&mut app, 'c');
+        type_str(&mut app, "p");
+        press(&mut app, KeyCode::Enter);
+        let fx = app.handle_msg(Msg::ClaudeStarted {
+            key: lkey("a"),
+            result: Err("no sh".into()),
+        });
+        assert!(!app.claude_starting(&lkey("a")));
+        assert_eq!(fx, vec![Effect::LoadClaude(vec![(lkey("a"), 1)])]);
+        assert!(toast_text(&app).contains("no sh"));
+    }
+
+    #[test]
+    fn exited_message_triggers_read() {
+        let mut app = app_with(&["a"]);
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Running)));
+        let fx = app.handle_msg(Msg::ClaudeExited { key: lkey("a") });
+        assert_eq!(fx, vec![Effect::LoadClaude(vec![(lkey("a"), 0)])]);
+    }
+
+    #[test]
+    fn big_c_opens_interactive_claude_resuming_session() {
+        let mut app = app_with(&["a"]);
+        select(&mut app, "a");
+        assert_eq!(
+            ch(&mut app, 'C'),
+            vec![Effect::OpenClaude {
+                path: lpath("a"),
+                session: None
+            }]
+        );
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Succeeded)));
+        assert_eq!(
+            ch(&mut app, 'C'),
+            vec![Effect::OpenClaude {
+                path: lpath("a"),
+                session: Some("sess-1".into())
+            }]
+        );
+        // Returning from it is silent and refreshes.
+        app.toast = None;
+        let fx = app.handle_msg(Msg::OpResult {
+            label: "claude".into(),
+            result: Ok(()),
+            refresh: true,
+        });
+        assert_eq!(app.toast, None);
+        assert!(fx.contains(&Effect::ListWorktrees));
+    }
+
+    #[test]
+    fn claude_refused_in_prunable_worktree() {
+        let mut app = new_app();
+        let mut gone = linked("gone");
+        gone.prunable = Some("missing".into());
+        app.handle_msg(Msg::Worktrees(Ok(vec![main_info(), gone])));
+        select(&mut app, "gone");
+        assert_empty(&ch(&mut app, 'c'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(toast_level(&app), Some(ToastLevel::Error));
+    }
+
+    #[test]
+    fn relist_and_removal_drop_runs_of_vanished_worktrees() {
+        let mut app = app_with(&["a", "b"]);
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Succeeded)));
+        give_claude(&mut app, &lkey("b"), Some(crun(RunState::Succeeded)));
+        app.handle_msg(Msg::Removed {
+            key: lkey("a"),
+            name: "a".into(),
+            result: Ok(()),
+        });
+        assert!(app.claude_of(&lkey("a")).is_none());
+        app.handle_msg(Msg::Worktrees(Ok(infos(&[]))));
+        assert!(app.claude_of(&lkey("b")).is_none());
+    }
+
+    // ------------------------------------------------- review / merge / PRs
+
+    fn finished(state: RunState, at: i64) -> ClaudeRun {
+        ClaudeRun {
+            finished_at: Some(at),
+            ..crun(state)
+        }
+    }
+
+    fn view_key(app: &App) -> Option<WorktreeKey> {
+        match &app.mode {
+            Mode::Review(v) => Some(v.key.clone()),
+            _ => None,
+        }
+    }
+
+    fn pr(branch: &str, state: crate::github::PrState) -> crate::github::PullRequest {
+        crate::github::PullRequest {
+            number: 7,
+            title: "Do the thing".into(),
+            url: "https://github.com/o/r/pull/7".into(),
+            state,
+            review: None,
+            checks: crate::github::Checks::Passing,
+            branch: branch.into(),
+            head_oid: "a".repeat(40),
+        }
+    }
+
+    /// main + a + b; a finished at 990, b failed earlier at 980, main runs.
+    fn review_app() -> App {
+        let mut app = app_with(&["a", "b"]);
+        give_claude(
+            &mut app,
+            &lkey("a"),
+            Some(finished(RunState::Succeeded, 990)),
+        );
+        give_claude(&mut app, &lkey("b"), Some(finished(RunState::Failed, 980)));
+        give_claude(&mut app, &WorktreeKey::Main, Some(crun(RunState::Running)));
+        for info in infos(&["a", "b"]) {
+            give_snapshot(&mut app, &info, snap(900, false));
+        }
+        app
+    }
+
+    #[test]
+    fn review_queue_is_finished_runs_oldest_first() {
+        let mut app = review_app();
+        assert_eq!(app.review_queue(), vec![lkey("b"), lkey("a")]);
+        select(&mut app, "main");
+        let fx = ch(&mut app, 'R');
+        assert_eq!(
+            fx,
+            vec![Effect::LoadDiff {
+                key: lkey("b"),
+                path: lpath("b"),
+                base: Some("main".into()),
+            }]
+        );
+        assert_eq!(view_key(&app), Some(lkey("b")));
+        assert_eq!(
+            sel_name(&app).as_deref(),
+            Some("b"),
+            "list follows the review"
+        );
+
+        app.handle_msg(Msg::Diff {
+            key: lkey("b"),
+            path: lpath("b"),
+            result: Ok(crate::review::parse_patch("diff --git a/x b/x\n+1\n")),
+        });
+        let Mode::Review(view) = &app.mode else {
+            panic!()
+        };
+        assert!(matches!(view.diff, Load::Ready(_)));
+        // A stale diff for another worktree is ignored.
+        app.handle_msg(Msg::Diff {
+            key: lkey("a"),
+            path: lpath("a"),
+            result: Err("x".into()),
+        });
+        let Mode::Review(view) = &app.mode else {
+            panic!()
+        };
+        assert!(matches!(view.diff, Load::Ready(_)));
+
+        ch(&mut app, 'j');
+        let Mode::Review(view) = &app.mode else {
+            panic!()
+        };
+        assert_eq!(view.scroll, 1);
+        ch(&mut app, 'n');
+        assert_eq!(view_key(&app), Some(lkey("a")));
+        ch(&mut app, 'n');
+        assert_eq!(view_key(&app), Some(lkey("b")), "wraps");
+        ch(&mut app, 'p');
+        assert_eq!(view_key(&app), Some(lkey("a")));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn review_opens_at_the_selected_worktree_or_says_it_is_empty() {
+        let mut app = review_app();
+        select(&mut app, "a");
+        ch(&mut app, 'R');
+        assert_eq!(view_key(&app), Some(lkey("a")));
+
+        let mut app = app_with(&["a"]);
+        assert_empty(&ch(&mut app, 'R'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(toast_level(&app), Some(ToastLevel::Info));
+    }
+
+    #[test]
+    fn dismissing_in_review_moves_on_until_empty() {
+        let mut app = review_app();
+        ch(&mut app, 'R');
+        let fx = ch(&mut app, 'x');
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::DismissClaude { key, .. } if *key == lkey("b")))
+        );
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::LoadDiff { key, .. } if *key == lkey("a")))
+        );
+        assert_eq!(view_key(&app), Some(lkey("a")));
+        ch(&mut app, 'x');
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(toast_level(&app), Some(ToastLevel::Success));
+        assert_eq!(app.review_queue(), Vec::<WorktreeKey>::new());
+    }
+
+    #[test]
+    fn accept_without_remote_merges_into_the_base_worktree() {
+        let mut app = review_app();
+        let mut dirty = snap(900, true);
+        dirty.status.files.push(crate::git::FileChange {
+            path: "src/x.rs".into(),
+            orig_path: None,
+            index: '.',
+            worktree: 'M',
+        });
+        give_snapshot(&mut app, &linked("a"), dirty);
+        // A merge into a worktree where Claude works is refused.
+        give_claude(&mut app, &WorktreeKey::Main, None);
+        select(&mut app, "a");
+        ch(&mut app, 'R');
+        assert_empty(&ch(&mut app, 'a'));
+        let Mode::MergeInto(form) = &app.mode else {
+            panic!("{:?}", app.mode)
+        };
+        assert_eq!(form.source_branch, "a");
+        let names: Vec<&str> = form.targets.iter().map(|t| t.branch.as_str()).collect();
+        assert_eq!(names, ["main", "b"]);
+        assert_eq!(form.targets[form.selected].branch, "main", "base branch");
+        assert_eq!(form.changes, 1);
+        assert_eq!(
+            form.subject, "fix the tests",
+            "prompt when there is no purpose"
+        );
+
+        ch(&mut app, 's');
+        let Mode::MergeInto(form) = &app.mode else {
+            panic!()
+        };
+        assert_eq!(form.style, crate::merge::MergeStyle::Ff);
+        ch(&mut app, 's');
+        ch(&mut app, 's');
+        let fx = press(&mut app, KeyCode::Enter);
+        let [Effect::Merge { key, target, req }] = fx.as_slice() else {
+            panic!("{fx:?}")
+        };
+        assert_eq!((key, target), (&lkey("a"), &WorktreeKey::Main));
+        assert_eq!(req.target_branch, "main");
+        assert_eq!(req.style, crate::merge::MergeStyle::Merge);
+        assert_eq!(req.commit_first.as_deref(), Some("fix the tests"));
+        assert_eq!(req.message, "Merge a: fix the tests");
+        assert!(app.busy.is_some());
+
+        let fx = app.handle_msg(Msg::Merged {
+            key: lkey("a"),
+            target: WorktreeKey::Main,
+            target_branch: "main".into(),
+            result: Ok(crate::merge::MergeOutcome {
+                committed: true,
+                merged_head: "a".repeat(40),
+                commits: 2,
+            }),
+        });
+        assert!(app.busy.is_none());
+        let meta = app.meta_of(&lkey("a"));
+        assert_eq!(meta.state, WorkState::Done);
+        assert_eq!(meta.merged.as_ref().unwrap().into, "main");
+        assert!(fx.iter().any(|e| matches!(e, Effect::SaveMeta(_))));
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::DismissClaude { key, .. } if *key == lkey("a")))
+        );
+        assert_eq!(
+            view_key(&app),
+            Some(lkey("b")),
+            "back to the queue, next entry"
+        );
+    }
+
+    #[test]
+    fn failed_merge_returns_to_the_same_review_entry() {
+        let mut app = review_app();
+        give_claude(&mut app, &WorktreeKey::Main, None);
+        select(&mut app, "a");
+        ch(&mut app, 'R');
+        ch(&mut app, 'm');
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter).as_slice(),
+            [Effect::Merge { .. }]
+        ));
+        app.handle_msg(Msg::Merged {
+            key: lkey("a"),
+            target: WorktreeKey::Main,
+            target_branch: "main".into(),
+            result: Err("merge conflicts in x".into()),
+        });
+        assert_eq!(toast_level(&app), Some(ToastLevel::Error));
+        assert_eq!(view_key(&app), Some(lkey("a")));
+        assert!(app.meta_of(&lkey("a")).merged.is_none());
+    }
+
+    #[test]
+    fn merge_dialog_refuses_dirty_target_and_cancels_back_to_review() {
+        let mut app = review_app();
+        give_snapshot(&mut app, &main_info(), snap(900, true));
+        select(&mut app, "a");
+        ch(&mut app, 'm');
+        assert_empty(&press(&mut app, KeyCode::Enter));
+        let Mode::MergeInto(form) = &app.mode else {
+            panic!()
+        };
+        assert!(form.error.as_deref().unwrap().contains("uncommitted"));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal), "opened from the list");
+
+        ch(&mut app, 'R');
+        let at = view_key(&app);
+        ch(&mut app, 'm');
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(view_key(&app), at, "opened from review");
+    }
+
+    #[test]
+    fn merge_refused_for_detached_or_busy_worktrees() {
+        let mut app = review_app();
+        select(&mut app, "main");
+        assert_empty(&ch(&mut app, 'm'));
+        assert!(matches!(app.mode, Mode::Normal), "Claude runs in main");
+        assert_eq!(toast_level(&app), Some(ToastLevel::Error));
+    }
+
+    #[test]
+    fn accept_with_remote_publishes_a_pr() {
+        let mut app = review_app();
+        app.has_remote = true;
+        select(&mut app, "a");
+        ch(&mut app, 'R');
+        ch(&mut app, 'a');
+        let Mode::Confirm {
+            kind: ConfirmKind::Publish { req, existing, .. },
+            ..
+        } = &app.mode
+        else {
+            panic!("{:?}", app.mode)
+        };
+        assert_eq!(req.branch, "a");
+        assert_eq!(req.base.as_deref(), Some("main"));
+        assert_eq!(req.title, "fix the tests");
+        assert!(req.body.contains("All green."));
+        assert_eq!(*existing, None);
+        let fx = ch(&mut app, 'y');
+        assert!(matches!(fx.as_slice(), [Effect::Publish { key, .. }] if *key == lkey("a")));
+
+        let fx = app.handle_msg(Msg::Published {
+            key: lkey("a"),
+            result: Ok(crate::review::PublishOutcome {
+                committed: false,
+                remote: "origin".into(),
+                pr_url: "https://github.com/o/r/pull/9".into(),
+                created: true,
+            }),
+        });
+        let meta = app.meta_of(&lkey("a"));
+        assert_eq!(meta.link.as_deref(), Some("https://github.com/o/r/pull/9"));
+        assert_eq!(meta.state, WorkState::Review);
+        assert!(fx.contains(&Effect::LoadPrs));
+        assert_eq!(view_key(&app), Some(lkey("b")));
+    }
+
+    #[test]
+    fn follow_up_from_review_continues_the_session() {
+        let mut app = review_app();
+        select(&mut app, "a");
+        ch(&mut app, 'R');
+        ch(&mut app, 'c');
+        let Mode::ClaudePrompt(form) = &app.mode else {
+            panic!()
+        };
+        assert!(form.continue_session);
+        assert_eq!(app.review_origin, Some(lkey("a")));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(view_key(&app), Some(lkey("a")), "esc returns to review");
+
+        ch(&mut app, 'c');
+        type_str(&mut app, "also add docs");
+        let fx = press(&mut app, KeyCode::Enter);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::StartClaude { resume: Some(s), .. } if s == "sess-1"
+        )));
+        assert_eq!(
+            view_key(&app),
+            Some(lkey("b")),
+            "a left the queue while it runs"
+        );
+    }
+
+    #[test]
+    fn prs_load_on_startup_poll_and_stop_when_unavailable() {
+        let mut app = new_app();
+        assert!(
+            !app.startup_effects().contains(&Effect::LoadPrs),
+            "no remote"
+        );
+        assert!(app.github.disabled.is_some());
+
+        let mut app = new_app();
+        app.has_remote = true;
+        assert!(app.startup_effects().contains(&Effect::LoadPrs));
+        assert_eq!(app.load_prs(false), None, "one in flight");
+        app.handle_msg(Msg::Prs(Err(crate::github::PrError {
+            message: "gh auth login".into(),
+            permanent: true,
+        })));
+        assert!(app.github.disabled.is_some());
+        app.now += 10_000;
+        assert!(
+            !tick(&mut app).contains(&Effect::LoadPrs),
+            "off after a permanent error"
+        );
+        let fx = ch(&mut app, 'r');
+        assert!(fx.contains(&Effect::LoadPrs), "manual refresh retries");
+
+        app.handle_msg(Msg::Prs(Ok(vec![pr("a", crate::github::PrState::Open)])));
+        assert!(app.github.disabled.is_none() && app.github.loaded);
+        app.now += 10_000;
+        assert!(tick(&mut app).contains(&Effect::LoadPrs), "polled again");
+        app.handle_msg(Msg::Prs(Err(crate::github::PrError {
+            message: "network".into(),
+            permanent: false,
+        })));
+        assert_eq!(app.github.prs.len(), 1, "transient errors keep the data");
+        assert_eq!(app.github.error.as_deref(), Some("network"));
+    }
+
+    #[test]
+    fn pr_suggested_state_and_link_fallback() {
+        let mut app = app_with(&["a"]);
+        app.has_remote = true;
+        select(&mut app, "a");
+        ch(&mut app, 'a');
+        assert_eq!(toast_level(&app), Some(ToastLevel::Info), "no PR yet");
+
+        app.handle_msg(Msg::Prs(Ok(vec![pr("a", crate::github::PrState::Merged)])));
+        let wt = app.selected().unwrap().clone();
+        assert_eq!(app.pr_of(&wt).map(|p| p.number), Some(7));
+        assert_eq!(
+            ch(&mut app, 'u'),
+            vec![Effect::OpenUrl("https://github.com/o/r/pull/7".into())]
+        );
+        let fx = ch(&mut app, 'a');
+        assert!(matches!(fx.as_slice(), [Effect::SaveMeta(_)]));
+        assert_eq!(app.meta_of(&lkey("a")).state, WorkState::Done);
+        assert_empty(&ch(&mut app, 'a'));
+    }
+
+    #[test]
+    fn clean_merged_confirms_safe_targets_and_lists_the_rest() {
+        let mut app = app_with(&["a", "b", "c"]);
+        for info in infos(&["a", "b", "c"]) {
+            give_snapshot(&mut app, &info, snap(900, false));
+        }
+        let record = |head: &str| crate::meta::MergeRecord {
+            into: "main".into(),
+            head: head.into(),
+            at: 1,
+        };
+        set_meta(&mut app, &lkey("a"), |m| {
+            m.merged = Some(record(&"a".repeat(40)));
+        });
+        set_meta(&mut app, &lkey("b"), |m| m.merged = Some(record("old")));
+        ch(&mut app, 'M');
+        let Mode::Confirm {
+            kind: ConfirmKind::CleanMerged { targets, skipped },
+            ..
+        } = &app.mode
+        else {
+            panic!("{:?}", app.mode)
+        };
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].key, lkey("a"));
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, "b");
+        let fx = ch(&mut app, 'y');
+        assert!(matches!(fx.as_slice(), [Effect::CleanMerged(t)] if t.len() == 1));
+        assert!(app.busy.is_some());
+
+        let fx = app.handle_msg(Msg::Cleaned {
+            removed: vec![lkey("a")],
+            failed: vec![],
+        });
+        assert!(app.busy.is_none());
+        assert!(app.meta.get(&lkey("a")).is_none());
+        assert!(fx.iter().any(|e| matches!(e, Effect::SaveMeta(_))));
+        assert!(fx.contains(&Effect::ListWorktrees));
+        assert_eq!(toast_level(&app), Some(ToastLevel::Success));
+    }
+
+    #[test]
+    fn clean_merged_with_nothing_to_do_just_says_so() {
+        let mut app = app_with(&["a"]);
+        assert_empty(&ch(&mut app, 'M'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(toast_level(&app), Some(ToastLevel::Info));
     }
 }

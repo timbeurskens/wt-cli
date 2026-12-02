@@ -31,6 +31,20 @@ key hints at the bottom.
 - **Jump**: press Enter and your shell `cd`s into the worktree (with the
   shell integration). Open an editor or a shell in a worktree, copy its path
   (OSC 52, works over SSH), open its link in the browser.
+- **Claude Code runs**: press `c` to give [Claude Code](https://claude.com/claude-code)
+  a prompt in the selected worktree. It runs headless in the background —
+  even after you quit `wt` — and its status (running, done, failed) shows
+  in the list, the header and the detail pane. `C` continues the session
+  interactively.
+- **Review queue**: `R` steps through finished Claude runs with their full
+  diff against the base branch. Accept, follow up, dismiss or discard each
+  one without leaving the keyboard.
+- **Merge between worktrees** (`m`, `wt merge`): land a worktree's branch in
+  another worktree locally — merge commit, fast-forward or squash. Works in
+  repositories without any remote; conflicts are rolled back.
+- **Pull requests and CI** via the GitHub CLI: PR number, state, review
+  decision and check status per worktree, a suggested workflow state (`a`),
+  and one-key cleanup of merged worktrees (`M`, `wt clean`).
 - **Scriptable CLI** for everything (`wt list --json`, `wt new`, `wt set`, …).
 
 ## Install
@@ -90,6 +104,15 @@ Run `wt` anywhere inside a repository. Press `?` for this table in-app.
 | `s` | Pick state |
 | `>` / `.`, `<` / `,` | Next / previous state |
 | `p` | Pin / unpin |
+| **Claude** | |
+| `c` | Run a Claude prompt in this worktree |
+| `C` | Open Claude interactively (resumes the last run's session) |
+| `x` | Stop the running Claude run / dismiss a finished one |
+| **Review** | |
+| `R` | Review finished Claude runs (see below) |
+| `m` | Merge into another worktree |
+| `M` | Clean up merged worktrees (and their branches) |
+| `a` | Apply the state the PR suggests |
 | **View** | |
 | `/` | Filter (Enter keeps it, Esc clears it) |
 | `Esc` | Clear filter |
@@ -106,7 +129,15 @@ change the state. In the new-worktree form, `Ctrl-n` / `Ctrl-p` pick from
 matching existing branches and `Tab` accepts a suggestion. In the state
 picker, `j` / `k` move, `Enter` applies and `1`–`6` pick a state directly.
 In the remove dialog, `f` toggles force, `b` also deletes the branch, and
-`y` / `Enter` confirm.
+`y` / `Enter` confirm. In the Claude prompt, `Enter` runs and `Esc`
+cancels; after an earlier run, `Tab` moves to the session choice, where
+`←` / `→` (or `Space`) switch between a new session and continuing the
+last one. In the merge dialog, `j` / `k` (or `1`–`9`) pick the target,
+`s` cycles the merge style and `Enter` merges. In the review view: `j` /
+`k`, `Space` / `PgDn`, `g` / `G` scroll; `n` / `p` (or `Tab`) move through
+the queue; `a` accepts, `m` merges into a chosen worktree, `c` follows up,
+`C` opens the session, `o` opens the editor, `x` dismisses, `d` discards,
+`r` reloads and `Esc` closes.
 
 ## CLI
 
@@ -120,14 +151,16 @@ purpose as well.
 | Command | Description |
 |---|---|
 | `wt` | Open the TUI. |
-| `wt list [--json] [--state <s>]` (alias `ls`) | Table of worktrees: state, name, purpose, changes (`+staged ~modified ?untracked !conflicted`), ahead/behind (`↑1 ↓2`, `=` in sync), path. `--json` emits a stable machine-readable array. |
+| `wt list [--json] [--state <s>] [--prs]` (alias `ls`) | Table of worktrees: state, name, purpose, changes (`+staged ~modified ?untracked !conflicted`), ahead/behind (`↑1 ↓2`, `=` in sync), path. `--json` emits a stable machine-readable array. `--prs` also fetches pull requests with `gh` (adds `pr` to the JSON). |
 | `wt new <branch> [--base <ref>] [--purpose <text>] [--state <s>] [--tag <t>]… [--path <p>] [--link <url>]` | Check out `<branch>` in a new worktree (created from `--base` / the default base if it does not exist yet), record its metadata and print the path. |
 | `wt go <query>` | `cd` into a worktree (prints the path without shell integration). |
 | `wt path <query>` | Print a worktree's path, e.g. `code "$(wt path login)"`. |
 | `wt set [<query>] [--purpose …] [--state …] [--tag <t>]… [--clear-tags] [--link …] [--clear-link] [--pin \| --unpin] [--notes <text>\|-]` | Update metadata; defaults to the worktree you are in. `--notes -` reads stdin. |
-| `wt show [<query>]` | Details: purpose, state, tags, link, status, recent commits, notes. |
+| `wt show [<query>]` | Details: purpose, state, tags, link, status, recent commits, the latest Claude run, notes. |
 | `wt rm <query> [--force] [--delete-branch]` (alias `remove`) | Remove a worktree and its metadata (never the main worktree). |
 | `wt prune` | `git worktree prune`, then drop metadata of worktrees that no longer exist. |
+| `wt merge [<query>] [--into <query>] [--style merge\|ff\|squash] [--commit] [-m/--message <msg>]` | Merge a worktree's branch (default: the current one) into another worktree (default: the one with the base branch, else the main worktree). `--commit` commits uncommitted changes first. Marks the worktree `done`. |
+| `wt clean [-n/--dry-run]` | Remove merged worktrees with their branches: PR merged on GitHub, or merged by `wt merge` — and unchanged since. |
 | `wt init <zsh\|bash\|fish>` | Print the shell integration. |
 | `wt completions <shell>` | Print shell completions. |
 | `wt config [--path \| --default]` | Show the effective configuration, its file path, or a commented default file. |
@@ -155,8 +188,97 @@ wt config --default > "$(wt config --path)"
 | `refresh_interval_secs` | `30` | Automatic status refresh interval; `0` disables (focus changes and `r` still refresh). |
 | `hide_done` | `false` | Hide `done` worktrees at startup. |
 | `recent_commits` | `10` | Commits shown in the detail pane. |
+| `claude_command` | `"claude --permission-mode auto"` | Claude Code command for `c` / `C`, may include arguments. `wt` appends `-p --output-format stream-json --verbose` for headless runs. |
+| `github_refresh_secs` | `120` | Seconds between PR/CI refreshes through `gh`; `0` disables. Off automatically without `gh`, a remote or a login. |
+| `merge_style` | `"merge"` | Local merges (`m`, `wt merge`, review accept without a remote): `"merge"` (always a merge commit), `"ff"` (fast-forward only) or `"squash"`. |
+| `notify_command` | `""` | Shell command run when a headless Claude run ends — even after `wt` has exited. `$WT_WORKTREE` and `$WT_EXIT_CODE` are set. |
 
 Unknown keys are rejected so typos surface immediately.
+
+## Claude Code runs
+
+`c` asks for a prompt and starts `claude -p` in the selected worktree. The
+prompt goes in on stdin and the output is `--output-format stream-json`.
+The run is **detached**: it has its own process group and writes to files,
+so you can keep using `wt`, `cd` into another worktree with Enter, or quit.
+`wt` shows the run again the next time it starts. One run per worktree at
+a time; a new prompt replaces the record of the previous, finished run.
+
+- **List**: a spinner while Claude works, then `✻` in green (done), red
+  (failed or interrupted) or yellow (stopped). The header counts active runs.
+- **Detail pane**: state, elapsed time, turns and cost, the prompt, and
+  either Claude's latest action (`Edit src/main.rs`, `Bash cargo test`) or
+  its final answer. A toast appears when a run finishes.
+- **Continue**: `C` opens Claude interactively on the run's session
+  (`claude --resume <id>`), with `wt` suspended. For a quick follow-up
+  without leaving `wt`, press `c` and pick *continue the last run's
+  session*.
+- **Stop / dismiss**: `x` sends SIGTERM to a running Claude and everything
+  it started (after confirmation). On a finished run, `x` deletes the
+  record. Removing a worktree stops its run.
+- **Permissions**: a headless run cannot ask you anything, so tool calls
+  that would need a prompt are refused. The default `claude_command` uses
+  auto mode (`--permission-mode auto`), which approves or refuses each such
+  call on its own. Choose another mode in the config, e.g.
+  `claude_command = "claude --permission-mode acceptEdits"` to allow only
+  file edits. Refused calls show up in the detail pane.
+- `wt show` prints the latest run, and `wt list --json` includes it as
+  `claude`.
+
+Runs live next to the metadata in `$GIT_COMMON_DIR/wt/runs/` (`main/`, or
+`linked/<admin name>/` for a linked worktree): `run.json`, `prompt.txt`,
+`stream.jsonl` (Claude's full output), `stderr.log` and the recorded exit
+status. `wt prune` drops runs of worktrees that no longer exist.
+
+## Reviewing, merging and pull requests
+
+**Review queue.** Every worktree whose Claude run has finished waits in the
+review queue, oldest first. `R` opens it: Claude's prompt and summary, the
+commits it made, untracked files and the full diff against the merge base
+with the base branch (`default_base`) — committed and uncommitted work
+together. For each entry:
+
+- `a` **accept**. With a remote: commit any uncommitted changes, push the
+  branch and open a pull request (or reuse the open one); the PR link is
+  stored and the worktree moves to `review`. Without a remote: merge it
+  locally (below). Both ask for confirmation first.
+- `c` **follow up**: a new prompt that continues the run's session.
+- `x` **dismiss**: drop the run record (nothing in the worktree changes).
+- `d` **discard**: remove the worktree.
+
+Accepting, following up or dismissing moves on to the next entry.
+
+**Local merges.** `m` (or `wt merge`) merges a worktree's branch into the
+branch checked out in another worktree, by running git in that worktree. The
+target defaults to the worktree that has the base branch checked out, else
+the main worktree. The target must have no uncommitted changes; uncommitted
+changes in the source are committed first (the TUI shows them in the dialog,
+the CLI needs `--commit`). A merge that conflicts is rolled back
+(`git reset --merge`) and the conflicting files are reported, so the target
+is always left as it was. The merged worktree becomes `done` and remembers
+what was merged.
+
+**Pull requests.** With the [GitHub CLI](https://cli.github.com) installed
+and logged in, `wt` fetches the repository's recent PRs (one `gh pr list`
+call every `github_refresh_secs`, and on `r`). A worktree's PR is the one
+whose head is its branch (forks are ignored). The list shows `#12✓` (green
+open, grey draft, magenta merged, red closed; `✓` checks passed, `●`
+running, `✗` failed), the detail pane the review decision and checks, and
+`u` opens the PR when no link is set. When the PR suggests another state —
+merged → `done`; changes requested or failing checks → `active`; open →
+`review` — the detail pane says so and `a` applies it. Deliberate states
+(`blocked`, `planned`, `paused`) are never overridden for open PRs.
+
+**Cleanup.** `M` (or `wt clean`) removes worktrees whose work has landed —
+PR merged, or merged with `wt merge` — and force-deletes their branches
+(needed after squash merges). It only does so while the branch still points
+at the commit that was merged and the worktree has no uncommitted or
+untracked files; everything else is listed as kept, with the reason.
+
+**Notifications.** Set `notify_command` to hear about finished runs even
+after quitting `wt`, e.g. on macOS
+`osascript -e 'display notification "Claude finished" with title "wt"'` or
+on Linux `notify-send wt "Claude finished in $WT_WORKTREE"`.
 
 ## Where metadata lives
 
@@ -183,6 +305,7 @@ rename). `wt prune` drops entries for worktrees that no longer exist.
  ui/*                       pure rendering of `App` into a ratatui Frame
  app/*                      pure state machine: keys/messages -> state + effects
  workspace.rs               blocking façade combining repo + config + metadata
+ claude.rs                  detached headless Claude Code runs per worktree
  git/*, meta/*, config.rs   git plumbing, metadata store, configuration
  model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs   leaf utilities
 ```
@@ -216,4 +339,15 @@ cargo clippy --all-targets      # pedantic lints are enabled in Cargo.toml
 
 ## License
 
-MIT
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.

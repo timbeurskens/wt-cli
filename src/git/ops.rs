@@ -192,13 +192,19 @@ impl Repo {
         {
             return Ok(Vec::new());
         }
-        let out = git.run([
+        self.log(worktree, "HEAD", n)
+    }
+
+    /// Up to `n` commits of `revisions` (e.g. `HEAD` or `base..HEAD`),
+    /// newest first.
+    pub fn log(&self, worktree: &Path, revisions: &str, n: usize) -> Result<Vec<CommitInfo>> {
+        let out = self.git.at(worktree).run([
             "log".to_owned(),
             // `log.showSignature` would otherwise mix gpg output into stdout.
             "--no-show-signature".to_owned(),
             format!("--max-count={n}"),
             format!("--format={LOG_FORMAT}"),
-            "HEAD".to_owned(),
+            revisions.to_owned(),
             "--".to_owned(),
         ])?;
         Ok(parse_log(&out))

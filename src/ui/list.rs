@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, HighlightSpacing, List, ListItem, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use super::{UiState, git_badges, spans_width, theme, truncate};
+use super::{UiState, claude_badge, git_badges, pr_badge, spans_width, theme, truncate};
 use crate::app::App;
 use crate::model::Worktree;
 use crate::timefmt;
@@ -173,15 +173,25 @@ fn row(app: &App, wt: &Worktree, width: usize, selected: bool) -> Line<'static> 
     Line::from(spans)
 }
 
-/// Right-aligned part of a row: git badges, lock/prunable markers, age.
+/// Right-aligned part of a row: Claude badge, git badges, lock/prunable
+/// markers, age.
 fn right_badges(app: &App, wt: &Worktree) -> Vec<Span<'static>> {
-    let mut spans = if wt.info.is_bare {
+    let mut spans = Vec::new();
+    if let Some(badge) = pr_badge(app, wt) {
+        spans.extend(badge);
+        spans.push(Span::raw(" "));
+    }
+    if let Some(badge) = claude_badge(app, &wt.info.key) {
+        spans.push(badge);
+        spans.push(Span::raw(" "));
+    }
+    spans.extend(if wt.info.is_bare {
         vec![Span::styled("bare", theme::dim())]
     } else if wt.info.prunable.is_some() {
         vec![Span::styled("prunable", theme::error())]
     } else {
         git_badges(&wt.snapshot)
-    };
+    });
     if wt.info.locked.is_some() {
         spans.push(Span::raw(" 🔒"));
     }

@@ -28,6 +28,12 @@ pub struct WorktreeInfo {
 }
 
 impl WorktreeInfo {
+    /// Whether there is a working directory to run git status, a shell or
+    /// Claude in (neither bare nor prunable).
+    pub fn has_checkout(&self) -> bool {
+        !self.is_bare && self.prunable.is_none()
+    }
+
     /// A record for `path` with every attribute unset; `index` is the
     /// record's position in the listing (0 = main worktree).
     fn new(path: PathBuf, index: usize) -> Self {

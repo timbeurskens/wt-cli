@@ -1,12 +1,11 @@
 //! Loading/saving `meta.toml`.
 
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-
-use tempfile::NamedTempFile;
 
 use super::MetaFile;
 use crate::error::{Error, Result};
+use crate::fsutil;
 
 /// Comment header written at the top of every saved `meta.toml`.
 const HEADER: &str =
@@ -36,19 +35,10 @@ pub fn load(path: &Path) -> Result<MetaFile> {
 /// `persist` it over `path`.
 /// Prepends a short `# Managed by wt` comment header.
 pub fn save(path: &Path, meta: &MetaFile) -> Result<()> {
-    let body = toml::to_string_pretty(meta)?;
+    let body = format!("{HEADER}{}", toml::to_string_pretty(meta)?);
     let dir = parent_dir(path);
     std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-
-    let mut tmp = NamedTempFile::new_in(dir).map_err(|e| Error::io(dir, e))?;
-    let write = |file: &mut NamedTempFile| -> std::io::Result<()> {
-        file.write_all(HEADER.as_bytes())?;
-        file.write_all(body.as_bytes())?;
-        file.as_file().sync_all()
-    };
-    write(&mut tmp).map_err(|e| Error::io(tmp.path(), e))?;
-    tmp.persist(path).map_err(|e| Error::io(path, e.error))?;
-    Ok(())
+    fsutil::write_atomic(dir, path, body.as_bytes())
 }
 
 /// Directory that will contain `path` (`.` for a bare file name).

@@ -32,6 +32,12 @@ pub fn relative(now: i64, then: i64) -> String {
     format!("{}{suffix}", age / unit)
 }
 
+/// Compact duration of `secs` seconds, e.g. `45s`, `3m 12s`, `1h 5m 3s`
+/// (jiff's friendly format); negative values count as zero.
+pub fn duration(secs: i64) -> String {
+    format!("{:#}", jiff::SignedDuration::from_secs(secs.max(0)))
+}
+
 /// Calendar date `YYYY-MM-DD` of a unix timestamp in the system time zone
 /// (via `jiff`); falls back to UTC if the zone is unavailable, and to `"?"`
 /// for out-of-range timestamps.
@@ -59,6 +65,15 @@ mod tests {
     #[test]
     fn now_is_plausible() {
         assert!(now() > NOW);
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration(0), "0s");
+        assert_eq!(duration(45), "45s");
+        assert_eq!(duration(192), "3m 12s");
+        assert_eq!(duration(3903), "1h 5m 3s");
+        assert_eq!(duration(-5), "0s");
     }
 
     #[test]

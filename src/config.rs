@@ -63,7 +63,37 @@ const FIELD_DOCS: &[(&str, &str)] = &[
         "recent_commits",
         "Number of recent commits shown in the detail pane.",
     ),
+    (
+        "claude_command",
+        "Claude Code command for prompts run from the TUI (c), may include arguments.\n\
+         wt appends `-p --output-format stream-json --verbose` and passes the prompt\n\
+         on stdin. Headless runs cannot answer permission prompts, so pick a\n\
+         permission mode here, e.g. `claude --permission-mode acceptEdits`.",
+    ),
+    (
+        "github_refresh_secs",
+        "Seconds between pull request / CI refreshes through the GitHub CLI (gh);\n\
+         0 disables. Switched off automatically without gh, a GitHub remote or a login.",
+    ),
+    (
+        "merge_style",
+        "How `m` / `wt merge` (and review accept without a remote) merge a worktree's\n\
+         branch into another worktree: \"merge\" (always a merge commit), \"ff\"\n\
+         (fast-forward only) or \"squash\" (one commit).",
+    ),
+    (
+        "notify_command",
+        "Command run (via sh) when a headless Claude run ends, even after wt has\n\
+         exited. Empty = none. $WT_WORKTREE is the worktree path, $WT_EXIT_CODE\n\
+         claude's exit status. macOS example:\n\
+         osascript -e 'display notification \"Claude finished\" with title \"wt\"'",
+    ),
 ];
+
+/// Default [`Config::claude_command`]: auto mode, which approves or refuses
+/// each tool call that needs permission on its own, since a headless run
+/// cannot prompt.
+pub const DEFAULT_CLAUDE_COMMAND: &str = "claude --permission-mode auto";
 
 /// Default worktree location template. See [`render_worktree_path`].
 pub const DEFAULT_WORKTREE_PATH: &str = "{repo_parent}/{repo}.worktrees/{branch}";
@@ -95,6 +125,16 @@ pub struct Config {
     pub hide_done: bool,
     /// Number of commits shown in the detail pane.
     pub recent_commits: usize,
+    /// Claude Code command (program + arguments) for prompts run from the
+    /// TUI; see [`crate::claude::run_argv`]. Blank → `claude`.
+    pub claude_command: String,
+    /// Seconds between PR/CI refreshes through `gh`; 0 disables.
+    pub github_refresh_secs: u64,
+    /// How local merges land; see [`crate::merge::MergeStyle`].
+    pub merge_style: crate::merge::MergeStyle,
+    /// Shell command run when a headless Claude run ends (blank: none); see
+    /// [`crate::claude::NOTIFY_ENV`].
+    pub notify_command: String,
 }
 
 impl Default for Config {
@@ -108,6 +148,10 @@ impl Default for Config {
             refresh_interval_secs: 30,
             hide_done: false,
             recent_commits: 10,
+            claude_command: DEFAULT_CLAUDE_COMMAND.to_owned(),
+            github_refresh_secs: 120,
+            merge_style: crate::merge::MergeStyle::Merge,
+            notify_command: String::new(),
         }
     }
 }
@@ -196,6 +240,17 @@ impl Config {
         build_editor_argv(command, path)
     }
 
+    /// [`Config::claude_command`] split into argv with `shell_words`
+    /// (whitespace splitting on parse error); blank → `["claude"]`.
+    pub fn claude_argv(&self) -> Vec<String> {
+        split_command(&self.claude_command, crate::claude::DEFAULT_PROGRAM)
+    }
+
+    /// [`Config::notify_command`], or `None` when blank.
+    pub fn notify(&self) -> Option<&str> {
+        first_non_blank([Some(self.notify_command.as_str())])
+    }
+
     /// Resolve the shell program per the rules on [`Config::shell`].
     pub fn shell_program(&self) -> String {
         let env_shell = std::env::var("SHELL").ok();
@@ -227,13 +282,21 @@ fn first_non_blank<'a>(candidates: impl IntoIterator<Item = Option<&'a str>>) ->
         .find(|s| !s.is_empty())
 }
 
-/// Split `command` into argv and insert `path` (see [`Config::editor`]).
-fn build_editor_argv(command: &str, path: &Path) -> Vec<String> {
-    let mut argv = shell_words::split(command)
+/// Split a configured `command` into argv with `shell_words` (whitespace
+/// splitting on parse error); blank → `[fallback]`.
+fn split_command(command: &str, fallback: &str) -> Vec<String> {
+    let argv = shell_words::split(command)
         .unwrap_or_else(|_| command.split_whitespace().map(str::to_owned).collect());
     if argv.is_empty() {
-        argv.push(FALLBACK_EDITOR.to_owned());
+        vec![fallback.to_owned()]
+    } else {
+        argv
     }
+}
+
+/// Split `command` into argv and insert `path` (see [`Config::editor`]).
+fn build_editor_argv(command: &str, path: &Path) -> Vec<String> {
+    let mut argv = split_command(command, FALLBACK_EDITOR);
     let path = path.to_string_lossy();
     if argv.iter().any(|a| a.contains(PATH_PLACEHOLDER)) {
         for arg in &mut argv {
@@ -487,6 +550,21 @@ mod tests {
         assert_eq!(cfg.shell_program_with(Some("/bin/zsh")), "/bin/zsh");
         cfg.shell = "fish".into();
         assert_eq!(cfg.shell_program_with(Some("/bin/zsh")), "fish");
+    }
+
+    #[test]
+    fn claude_argv_splits_and_defaults() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.claude_argv(), ["claude", "--permission-mode", "auto"]);
+        cfg.claude_command = "  ".into();
+        assert_eq!(cfg.claude_argv(), ["claude"]);
+        cfg.claude_command = "claude --append-system-prompt 'be brief'".into();
+        assert_eq!(
+            cfg.claude_argv(),
+            ["claude", "--append-system-prompt", "be brief"]
+        );
+        cfg.claude_command = "claude 'oops".into();
+        assert_eq!(cfg.claude_argv(), ["claude", "'oops"]);
     }
 
     #[test]

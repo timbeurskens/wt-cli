@@ -10,6 +10,7 @@
 mod detail;
 mod list;
 mod popup;
+mod review;
 mod theme;
 
 use std::borrow::Cow;
@@ -22,9 +23,10 @@ use ratatui::widgets::{ListState, Paragraph};
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Input, Mode};
+use crate::app::{App, ClaudeStatus, Input, Mode};
+use crate::claude::RunState;
 use crate::meta::WorkState;
-use crate::model::{GitSnapshot, Load};
+use crate::model::{GitSnapshot, Load, WorktreeKey};
 
 /// Minimum terminal width for the side-by-side (list | detail) layout.
 const WIDE_LAYOUT_MIN_WIDTH: u16 = 100;
@@ -62,7 +64,11 @@ pub fn draw(frame: &mut Frame, app: &App, ui: &mut UiState) {
     };
 
     let mut cursor = header.and_then(|h| render_header(frame, h, app));
-    render_body(frame, body, app, ui);
+    if let Mode::Review(view) = &app.mode {
+        review::render(frame, body, app, view);
+    } else {
+        render_body(frame, body, app, ui);
+    }
     if let Some(f) = footer {
         render_footer(frame, f, app);
     }
@@ -168,13 +174,27 @@ fn header_title(app: &App) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Right part of the header: sort, hide-done indicator, loading spinner.
+/// Right part of the header: active Claude runs, sort, hide-done
+/// indicator, loading spinner.
 fn header_status(app: &App) -> Line<'static> {
-    let mut spans = vec![
+    let mut spans = Vec::new();
+    let active = app.claude_active();
+    if active > 0 {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            format!(
+                "{} {} {active}",
+                theme::spinner(app.tick),
+                theme::CLAUDE_GLYPH
+            ),
+            theme::claude(RunState::Running),
+        ));
+    }
+    spans.extend([
         Span::raw("  "),
         Span::styled("sort:", theme::dim()),
         Span::raw(app.sort.label()),
-    ];
+    ]);
     if app.hide_done {
         spans.push(Span::styled(
             format!("  {} hidden", WorkState::Done.icon()),
@@ -225,6 +245,9 @@ fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
             ("N", "notes"),
             ("p", "pin"),
             ("d", "remove"),
+            ("c", "claude"),
+            ("R", "review"),
+            ("m", "merge"),
             ("↵", "cd"),
             ("/", "filter"),
             ("q", "quit"),
@@ -255,6 +278,25 @@ fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
             ("tab", "next/accept"),
             ("^n/^p", "suggestions"),
             ("↵", "create"),
+            ("esc", "cancel"),
+        ],
+        Mode::ClaudePrompt(form) if form.session.is_some() => {
+            &[("↵", "run"), ("tab", "session"), ("esc", "cancel")]
+        }
+        Mode::ClaudePrompt(_) => &[("↵", "run"), ("esc", "cancel")],
+        // The review's actions are listed on its border.
+        Mode::Review(_) => &[
+            ("j/k", "scroll"),
+            ("g/G", "top/end"),
+            ("o", "editor"),
+            ("C", "claude"),
+            ("r", "reload"),
+            ("esc", "close"),
+        ],
+        Mode::MergeInto(_) => &[
+            ("j/k", "target"),
+            ("s", "style"),
+            ("↵", "merge"),
             ("esc", "cancel"),
         ],
         Mode::Confirm { .. } => &[
@@ -415,6 +457,31 @@ fn git_badges(snapshot: &Load<GitSnapshot>) -> Vec<Span<'static>> {
     spans
 }
 
+/// Claude status badge of a worktree: a spinner while starting or running,
+/// else [`theme::CLAUDE_GLYPH`] coloured by outcome; `None` without a run.
+fn claude_badge(app: &App, key: &WorktreeKey) -> Option<Span<'static>> {
+    let state = match app.claude_status(key)? {
+        ClaudeStatus::Starting => RunState::Running,
+        ClaudeStatus::Run(run) => run.state,
+    };
+    Some(Span::styled(
+        theme::claude_glyph(state, app.tick),
+        theme::claude(state),
+    ))
+}
+
+/// `#12✓` badge of a worktree's pull request, coloured by PR state and CI
+/// checks; `None` without a known PR.
+fn pr_badge(app: &App, wt: &crate::model::Worktree) -> Option<Vec<Span<'static>>> {
+    let pr = app.pr_of(wt)?;
+    let mut spans = vec![Span::styled(format!("#{}", pr.number), theme::pr(pr.state))];
+    let glyph = theme::checks_glyph(pr.checks);
+    if !glyph.is_empty() && pr.state.is_open() {
+        spans.push(Span::styled(glyph, theme::checks(pr.checks)));
+    }
+    Some(spans)
+}
+
 /// Total display width of `spans`.
 fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(Span::width).sum()
@@ -432,12 +499,16 @@ pub(crate) mod test_support {
 
     use super::{UiState, draw};
     use crate::app::{
-        App, AppInit, ConfirmKind, Input, MetaField, MetaForm, Mode, NewField, NewForm, SortKey,
+        App, AppInit, ClaudeField, ClaudeForm, ConfirmKind, Input, MergeForm, MergeTarget,
+        MetaField, MetaForm, Mode, NewField, NewForm, ReviewView, SortKey,
     };
+    use crate::claude::{ClaudeRun, RunState};
     use crate::config::{Config, PathContext};
     use crate::git::{CommitInfo, FileChange, StatusSummary, WorktreeInfo};
+    use crate::merge::CleanTarget;
     use crate::meta::{MetaFile, WorkState, WorktreeMeta};
     use crate::model::{GitSnapshot, Load, Worktree, WorktreeKey};
+    use crate::review::{PublishRequest, ReviewDiff};
 
     pub const NOW: i64 = 1_750_000_000;
 
@@ -572,6 +643,7 @@ pub(crate) mod test_support {
                 pinned: true,
                 created_at: Some(NOW - 30 * 86_400),
                 updated_at: Some(NOW - 86_400),
+                merged: None,
             },
         );
         meta.worktrees.insert(
@@ -603,6 +675,7 @@ pub(crate) mod test_support {
             default_base: Some("main".into()),
             meta,
             now: NOW,
+            has_remote: false,
         });
         app.worktrees = vec![main, login, spike, gone, done];
         app.branches = vec![
@@ -622,6 +695,48 @@ pub(crate) mod test_support {
         app.busy = None;
         app.now = NOW;
         app.tick = 3;
+        app
+    }
+
+    /// A Claude run in `state` with every optional field filled.
+    pub fn claude_run(state: RunState) -> ClaudeRun {
+        let finished = state != RunState::Running;
+        ClaudeRun {
+            prompt: "Make the login flow handle expired refresh tokens gracefully".into(),
+            started_at: NOW - 200,
+            pid: Some(4242),
+            resumed: None,
+            state,
+            exit_code: finished.then_some(i32::from(state == RunState::Failed)),
+            finished_at: finished.then_some(NOW - 8),
+            session_id: Some("sess-1".into()),
+            activity: Some("Bash cargo test --workspace".into()),
+            result: finished.then(|| {
+                (1..=12)
+                    .map(|i| format!("Result line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }),
+            turns: Some(12),
+            cost_micros: Some(431_000),
+            duration_ms: Some(192_000),
+            permission_denials: 2,
+        }
+    }
+
+    /// `app()` plus Claude runs: feat/login done, spike running, main failed.
+    pub fn app_with_claude() -> App {
+        let mut app = app();
+        app.claude.insert(
+            WorktreeKey::Linked("login".into()),
+            claude_run(RunState::Succeeded),
+        );
+        app.claude.insert(
+            WorktreeKey::Linked("spike".into()),
+            claude_run(RunState::Running),
+        );
+        app.claude
+            .insert(WorktreeKey::Main, claude_run(RunState::Failed));
         app
     }
 
@@ -683,7 +798,141 @@ pub(crate) mod test_support {
                 kind: ConfirmKind::Prune { orphans: 2 },
                 hint: None,
             },
+            Mode::ClaudePrompt(ClaudeForm::new(
+                WorktreeKey::Linked("login".into()),
+                "feat/login".into(),
+                PathBuf::from("/home/u/repo.worktrees/feat-login"),
+                None,
+            )),
+            Mode::ClaudePrompt(ClaudeForm {
+                prompt: Input::from("x".repeat(200)),
+                session: Some("sess-1".into()),
+                continue_session: true,
+                focus: ClaudeField::Session,
+                error: Some("type a prompt for Claude".into()),
+                ..ClaudeForm::new(
+                    WorktreeKey::Linked("login".into()),
+                    "feat/login".into(),
+                    PathBuf::from("/home/u/repo.worktrees/feat-login"),
+                    None,
+                )
+            }),
+            Mode::Confirm {
+                kind: ConfirmKind::StopClaude {
+                    key: WorktreeKey::Linked("spike".into()),
+                    name: "spike".into(),
+                },
+                hint: None,
+            },
+            Mode::Review(review_view(Load::Ready(review_diff()))),
+            Mode::Review(ReviewView {
+                scroll: 10_000,
+                ..review_view(Load::Ready(review_diff()))
+            }),
+            Mode::Review(review_view(Load::Pending)),
+            Mode::Review(review_view(Load::Failed("bad revision".into()))),
+            Mode::Review(review_view(Load::Ready(ReviewDiff {
+                base: "main".into(),
+                ..ReviewDiff::default()
+            }))),
+            Mode::MergeInto(merge_form()),
+            Mode::MergeInto(MergeForm {
+                changes: 0,
+                error: Some("main has uncommitted changes".into()),
+                ..merge_form()
+            }),
+            Mode::Confirm {
+                kind: ConfirmKind::Publish {
+                    key: WorktreeKey::Linked("login".into()),
+                    name: "feat/login".into(),
+                    req: PublishRequest {
+                        path: PathBuf::from("/home/u/repo.worktrees/feat-login"),
+                        branch: "feat/login".into(),
+                        base: Some("main".into()),
+                        title: "Implement the OAuth login flow".into(),
+                        body: "body".into(),
+                    },
+                    changes: 3,
+                    existing: None,
+                },
+                hint: None,
+            },
+            Mode::Confirm {
+                kind: ConfirmKind::CleanMerged {
+                    targets: vec![CleanTarget {
+                        key: WorktreeKey::Linked("docs".into()),
+                        path: PathBuf::from("/home/u/repo.worktrees/docs"),
+                        branch: "docs/readme".into(),
+                        head: "0123".into(),
+                        reason: "PR #9 merged".into(),
+                    }],
+                    skipped: vec![(
+                        "feat/login".into(),
+                        "has uncommitted or untracked files".into(),
+                    )],
+                },
+                hint: None,
+            },
         ]
+    }
+
+    pub fn review_diff() -> ReviewDiff {
+        let mut diff = crate::review::parse_patch(
+            "diff --git a/src/auth.rs b/src/auth.rs\n\
+             index 1..2 100644\n\
+             --- a/src/auth.rs\n\
+             +++ b/src/auth.rs\n\
+             @@ -1,2 +1,2 @@\n\
+             -fn refresh() {}\n\
+             +fn refresh() -> Result<Token> {}\n\
+             \tunchanged\n",
+        );
+        diff.base = "main".into();
+        diff.commits = vec![CommitInfo {
+            sha: "abc1234".into(),
+            subject: "Handle expired refresh tokens".into(),
+            author: "claude".into(),
+            timestamp: NOW - 60,
+        }];
+        diff.untracked = vec!["src/token_cache.rs".into()];
+        diff
+    }
+
+    fn review_view(diff: Load<ReviewDiff>) -> ReviewView {
+        ReviewView {
+            key: WorktreeKey::Linked("login".into()),
+            name: "feat/login".into(),
+            path: PathBuf::from("/home/u/repo.worktrees/feat-login"),
+            diff,
+            scroll: 0,
+        }
+    }
+
+    pub fn merge_form() -> MergeForm {
+        MergeForm {
+            key: WorktreeKey::Linked("login".into()),
+            source_path: PathBuf::from("/home/u/repo.worktrees/feat-login"),
+            source_branch: "feat/login".into(),
+            targets: vec![
+                MergeTarget {
+                    key: WorktreeKey::Main,
+                    branch: "main".into(),
+                    path: PathBuf::from("/home/u/repo"),
+                    dirty: false,
+                },
+                MergeTarget {
+                    key: WorktreeKey::Linked("docs".into()),
+                    branch: "docs/readme".into(),
+                    path: PathBuf::from("/home/u/repo.worktrees/docs"),
+                    dirty: true,
+                },
+            ],
+            selected: 0,
+            style: crate::merge::MergeStyle::Merge,
+            changes: 4,
+            subject: "Implement the OAuth login flow".into(),
+            error: None,
+        }
     }
 
     pub const SIZES: &[(u16, u16)] = &[
@@ -737,14 +986,60 @@ mod tests {
     fn never_panics_in_any_mode_or_size() {
         for mode in test_support::all_modes() {
             for loading in [false, true] {
-                let mut app = test_support::app();
-                app.mode = mode.clone();
-                app.loading = loading;
-                for &(w, h) in SIZES {
-                    let _ = test_support::render(&app, w, h);
+                for claude in [false, true] {
+                    let mut app = if claude {
+                        test_support::app_with_claude()
+                    } else {
+                        test_support::app()
+                    };
+                    app.mode = mode.clone();
+                    app.loading = loading;
+                    // Every row selected once, so the detail pane shows each run.
+                    for selected in 0..app.view.len() {
+                        app.selected = selected;
+                        for &(w, h) in SIZES {
+                            let _ = test_support::render(&app, w, h);
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn header_counts_active_claude_runs() {
+        let app = test_support::app_with_claude();
+        let s = screen(&app, 140, 30);
+        let header = s.lines().next().unwrap_or_default();
+        assert!(
+            header.contains(&format!("{} ✻ 1", theme::spinner(app.tick))),
+            "{header}"
+        );
+        let s = screen(&test_support::app(), 140, 30);
+        assert!(!s.lines().next().unwrap_or_default().contains('✻'));
+    }
+
+    #[test]
+    fn claude_badges_by_state() {
+        let app = test_support::app_with_claude();
+        let badge =
+            |key: &WorktreeKey| claude_badge(&app, key).map(|s| (s.content.to_string(), s.style));
+        assert_eq!(
+            badge(&WorktreeKey::Linked("login".into())),
+            Some(("✻".into(), theme::claude(RunState::Succeeded)))
+        );
+        assert_eq!(
+            badge(&WorktreeKey::Linked("spike".into())),
+            Some((
+                theme::spinner(app.tick).into(),
+                theme::claude(RunState::Running)
+            ))
+        );
+        assert_eq!(
+            badge(&WorktreeKey::Main).map(|b| b.1),
+            Some(theme::claude(RunState::Failed))
+        );
+        assert_eq!(badge(&WorktreeKey::Linked("docs".into())), None);
     }
 
     #[test]
@@ -923,5 +1218,117 @@ mod tests {
         let app = test_support::app();
         assert_eq!(text(&app.worktrees[1].snapshot), "+1 ~2 ?1 ↑3 ↓1");
         let _ = NOW;
+    }
+
+    #[test]
+    fn pr_badges_and_details() {
+        let mut app = test_support::app();
+        app.github.prs.insert(
+            "feat/login".into(),
+            crate::github::PullRequest {
+                number: 42,
+                title: "OAuth login".into(),
+                url: "https://github.com/o/r/pull/42".into(),
+                state: crate::github::PrState::Open,
+                review: Some(crate::github::Review::ChangesRequested),
+                checks: crate::github::Checks::Failing,
+                branch: "feat/login".into(),
+                head_oid: "x".into(),
+            },
+        );
+        app.github.loaded = true;
+        let s = screen(&app, 160, 40);
+        assert!(s.contains("#42✗"), "{s}");
+        assert!(
+            s.contains("#42 open · changes requested · ✗ checks failed"),
+            "{s}"
+        );
+        assert!(s.contains("OAuth login"), "{s}");
+        assert!(
+            s.contains("a sets ● active (PR #42 has changes requested)"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn review_view_shows_run_and_diff() {
+        let mut app = test_support::app_with_claude();
+        app.mode = test_support::all_modes()
+            .into_iter()
+            .find(|m| matches!(m, Mode::Review(v) if matches!(v.diff, Load::Ready(_)) && v.scroll == 0))
+            .unwrap();
+        let s = screen(&app, 120, 40);
+        assert!(s.contains("Review 2/2 feat/login"), "{s}");
+        assert!(
+            s.contains("Make the login flow handle expired"),
+            "prompt: {s}"
+        );
+        assert!(
+            s.contains("vs main · 1 file +1 −1 · 1 commit · 1 untracked"),
+            "{s}"
+        );
+        assert!(s.contains("Handle expired refresh tokens"), "{s}");
+        assert!(s.contains("?? src/token_cache.rs"), "{s}");
+        assert!(s.contains("+fn refresh() -> Result<Token> {}"), "{s}");
+        assert!(s.contains("a merge"), "accept merges without a remote: {s}");
+        app.has_remote = true;
+        assert!(screen(&app, 120, 40).contains("a publish PR"));
+    }
+
+    #[test]
+    fn review_view_scrolls_into_the_patch_and_clamps() {
+        let mut app = test_support::app_with_claude();
+        let mut diff = test_support::review_diff();
+        diff.patch = (0..100).map(|i| format!("+line {i}")).collect();
+        diff.truncated = true;
+        let view = |scroll| {
+            Mode::Review(crate::app::ReviewView {
+                key: WorktreeKey::Linked("login".into()),
+                name: "feat/login".into(),
+                path: std::path::PathBuf::from("/x"),
+                diff: Load::Ready(diff.clone()),
+                scroll,
+            })
+        };
+        app.mode = view(0);
+        let top = screen(&app, 80, 20);
+        assert!(
+            top.contains("vs main") && !top.contains("+line 99"),
+            "{top}"
+        );
+
+        // Past the header: the window starts inside the patch.
+        app.mode = view(60);
+        let mid = screen(&app, 80, 20);
+        assert!(!mid.contains("vs main"), "{mid}");
+        assert!(
+            mid.contains("+line 5") && !mid.contains("+line 99"),
+            "{mid}"
+        );
+
+        // Beyond the end: clamped so the last page shows, trailer included.
+        app.mode = view(10_000);
+        let end = screen(&app, 80, 20);
+        assert!(end.contains("+line 99"), "{end}");
+        assert!(end.contains("diff truncated"), "{end}");
+    }
+
+    #[test]
+    fn merge_dialog_lists_targets_style_and_warnings() {
+        let mut app = test_support::app();
+        app.mode = Mode::MergeInto(test_support::merge_form());
+        let s = screen(&app, 120, 40);
+        assert!(s.contains("Merge feat/login into:"), "{s}");
+        assert!(s.contains("docs/readme"), "{s}");
+        assert!(s.contains("uncommitted changes"), "{s}");
+        assert!(s.contains("merge commit (--no-ff)"), "{s}");
+        assert!(
+            s.contains("Merge feat/login: Implement the OAuth login flow"),
+            "{s}"
+        );
+        assert!(
+            s.contains("4 uncommitted changes in feat/login will be committed"),
+            "{s}"
+        );
     }
 }

@@ -6,30 +6,41 @@
 //! (and reused) without threads.
 
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use crate::app::{Effect, Msg};
+use crate::claude::{self, StartRequest};
+use crate::config::Config;
 use crate::git::{NewWorktree, Repo};
+use crate::merge::{self, CleanTarget, MergeRequest};
 use crate::meta::WorktreeMeta;
 use crate::model::{GitSnapshot, WorktreeKey};
-use crate::workspace;
+use crate::review::{self, PublishRequest};
+use crate::{timefmt, workspace};
 
 /// Dispatches background effects onto the rayon pool.
 #[derive(Debug, Clone)]
 pub struct Worker {
     repo: Arc<Repo>,
     recent_commits: usize,
+    /// Claude command (program + args), see [`Config::claude_argv`].
+    claude_command: Arc<[String]>,
+    /// Shell command run when a Claude run ends, see [`Config::notify`].
+    notify: Option<Arc<str>>,
     tx: Sender<Msg>,
 }
 
 impl Worker {
-    /// A worker for `repo` that loads `recent_commits` commits per snapshot
-    /// and reports results on `tx`.
-    pub fn new(repo: Repo, recent_commits: usize, tx: Sender<Msg>) -> Self {
+    /// A worker for `repo` configured by `config` (recent commits per
+    /// snapshot, Claude command) that reports results on `tx`.
+    pub fn new(repo: Repo, config: &Config, tx: Sender<Msg>) -> Self {
         Self {
             repo: Arc::new(repo),
-            recent_commits,
+            recent_commits: config.recent_commits,
+            claude_command: config.claude_argv().into(),
+            notify: config.notify().map(Arc::from),
             tx,
         }
     }
@@ -46,6 +57,15 @@ impl Worker {
                 | Effect::Remove { .. }
                 | Effect::Prune
                 | Effect::SetLock { .. }
+                | Effect::LoadClaude(_)
+                | Effect::StartClaude { .. }
+                | Effect::StopClaude { .. }
+                | Effect::DismissClaude { .. }
+                | Effect::LoadPrs
+                | Effect::LoadDiff { .. }
+                | Effect::Merge { .. }
+                | Effect::Publish { .. }
+                | Effect::CleanMerged(_)
         )
     }
 
@@ -75,6 +95,49 @@ impl Worker {
             Effect::Prune => self.spawn_job(prune),
             Effect::SetLock { path, lock } => {
                 self.spawn_job(move |repo| set_lock(repo, &path, lock.as_deref()));
+            }
+            Effect::LoadClaude(targets) => {
+                for (key, epoch) in targets {
+                    self.spawn_job(move |repo| load_claude(repo, key, epoch));
+                }
+            }
+            Effect::StartClaude {
+                key,
+                path,
+                prompt,
+                resume,
+            } => {
+                let command = Arc::clone(&self.claude_command);
+                let notify = self.notify.clone();
+                let tx = self.tx.clone();
+                self.spawn_job(move |repo| {
+                    let req = StartRequest {
+                        worktree: &path,
+                        prompt: &prompt,
+                        resume: resume.as_deref(),
+                        command: &command,
+                        notify: notify.as_deref(),
+                        now: timefmt::now(),
+                    };
+                    start_claude(repo, key, &req, tx)
+                });
+            }
+            Effect::StopClaude { key, epoch } => {
+                self.spawn_job(move |repo| stop_claude(repo, key, epoch));
+            }
+            Effect::DismissClaude { key, epoch } => {
+                self.spawn_job(move |repo| dismiss_claude(repo, key, epoch));
+            }
+            Effect::LoadPrs => self.spawn_job(load_prs),
+            Effect::LoadDiff { key, path, base } => {
+                self.spawn_job(move |repo| load_diff(repo, key, path, base.as_deref()));
+            }
+            Effect::Merge { key, target, req } => {
+                self.spawn_job(move |repo| merge_into(repo, key, target, &req));
+            }
+            Effect::Publish { key, req } => self.spawn_job(move |repo| publish(repo, key, &req)),
+            Effect::CleanMerged(targets) => {
+                self.spawn_job(move |repo| clean_merged(repo, &targets));
             }
             other => return Some(other),
         }
@@ -155,20 +218,28 @@ pub fn remove(
     force: bool,
     delete_branch: Option<&str>,
 ) -> Msg {
-    let result = remove_worktree_and_branch(repo, path, force, delete_branch);
+    let result = remove_worktree_and_branch(repo, &key, path, force, delete_branch);
     Msg::Removed { key, name, result }
 }
 
 /// Remove a worktree, then delete `branch` (same `force`). If the worktree
 /// was removed but the branch could not be deleted, the error says so.
+/// A Claude run in progress there is stopped first (it would keep writing
+/// into the removed directory); its record goes with the worktree.
 pub fn remove_worktree_and_branch(
     repo: &Repo,
+    key: &WorktreeKey,
     path: &Path,
     force: bool,
     branch: Option<&str>,
 ) -> Result<(), String> {
+    let run_dir = claude::run_dir(&repo.common_dir, key);
+    // Best effort: removal proceeds (and fails on its own) either way.
+    let _ = claude::stop(&run_dir);
     repo.remove_worktree(path, force)
         .map_err(|e| err_string(&e))?;
+    // The record is only bookkeeping; a leftover is dropped by `prune`.
+    let _ = claude::discard(&run_dir);
     if let Some(branch) = branch {
         repo.delete_branch(branch, force)
             .map_err(|e| format!("worktree removed, but deleting branch '{branch}' failed: {e}"))?;
@@ -176,13 +247,129 @@ pub fn remove_worktree_and_branch(
     Ok(())
 }
 
-/// `git worktree prune` → `Msg::OpResult { label: "prune", refresh: true }`.
+/// `git worktree prune`, then discard Claude runs of worktrees that no
+/// longer exist → `Msg::OpResult { label: "prune", refresh: true }`.
 pub fn prune(repo: &Repo) -> Msg {
     Msg::OpResult {
         label: "prune".into(),
-        result: repo.prune().map_err(|e| err_string(&e)),
+        result: prune_all(repo).map(drop).map_err(|e| err_string(&e)),
         refresh: true,
     }
+}
+
+/// `git worktree prune` plus [`claude::retain_live`] against the remaining
+/// worktrees; returns their keys and the number of Claude runs discarded.
+/// Shared with the CLI.
+pub fn prune_all(repo: &Repo) -> crate::Result<(Vec<WorktreeKey>, usize)> {
+    repo.prune()?;
+    // Everything git still lists survives (e.g. locked worktrees, which
+    // `git worktree prune` keeps).
+    let live: Vec<WorktreeKey> = repo.list_worktrees()?.into_iter().map(|w| w.key).collect();
+    let runs = claude::retain_live(&repo.common_dir, &live)?;
+    Ok((live, runs))
+}
+
+/// Read the Claude run of `key` → `Msg::Claude` (epoch echoed).
+pub fn load_claude(repo: &Repo, key: WorktreeKey, epoch: u64) -> Msg {
+    let result = claude::read(&claude::run_dir(&repo.common_dir, &key)).map_err(|e| err_string(&e));
+    Msg::Claude { key, epoch, result }
+}
+
+/// Start a detached Claude run → `Msg::ClaudeStarted`, then (via
+/// [`wait_for_exit`] on `tx`) `Msg::ClaudeExited` once it ends.
+pub fn start_claude(repo: &Repo, key: WorktreeKey, req: &StartRequest<'_>, tx: Sender<Msg>) -> Msg {
+    let dir = claude::run_dir(&repo.common_dir, &key);
+    let result = claude::start(&dir, req)
+        .map(|(run, child)| {
+            wait_for_exit(child, key.clone(), tx);
+            run
+        })
+        .map_err(|e| err_string(&e));
+    Msg::ClaudeStarted { key, result }
+}
+
+/// Reap `child` on a dedicated thread (no zombie is left behind) and report
+/// `Msg::ClaudeExited` when it ends. If the TUI exits first the thread dies
+/// with it and the run carries on detached.
+fn wait_for_exit(mut child: Child, key: WorktreeKey, tx: Sender<Msg>) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = tx.send(Msg::ClaudeExited { key });
+    });
+}
+
+/// Stop the Claude run of `key`, then read it back → `Msg::Claude`
+/// (a failure to stop → `Msg::OpResult { label: "stop Claude" }`).
+pub fn stop_claude(repo: &Repo, key: WorktreeKey, epoch: u64) -> Msg {
+    let dir = claude::run_dir(&repo.common_dir, &key);
+    if let Err(e) = claude::stop(&dir) {
+        return Msg::OpResult {
+            label: "stop Claude".into(),
+            result: Err(err_string(&e)),
+            refresh: false,
+        };
+    }
+    load_claude(repo, key, epoch)
+}
+
+/// Delete the record of a finished Claude run → `Msg::Claude { Ok(None) }`
+/// (failure → `Msg::OpResult { label: "dismiss Claude run" }`).
+pub fn dismiss_claude(repo: &Repo, key: WorktreeKey, epoch: u64) -> Msg {
+    match claude::discard(&claude::run_dir(&repo.common_dir, &key)) {
+        Ok(()) => Msg::Claude {
+            key,
+            epoch,
+            result: Ok(None),
+        },
+        Err(e) => Msg::OpResult {
+            label: "dismiss Claude run".into(),
+            result: Err(err_string(&e)),
+            refresh: false,
+        },
+    }
+}
+
+/// `gh pr list` for the repository → `Msg::Prs`.
+pub fn load_prs(repo: &Repo) -> Msg {
+    Msg::Prs(crate::github::load(&repo.root))
+}
+
+/// What the worktree changed since `base` → `Msg::Diff` (path echoed).
+pub fn load_diff(repo: &Repo, key: WorktreeKey, path: PathBuf, base: Option<&str>) -> Msg {
+    let result = review::load(repo, &path, base).map_err(|e| err_string(&e));
+    Msg::Diff { key, path, result }
+}
+
+/// Merge `key` into `target` → `Msg::Merged`.
+pub fn merge_into(repo: &Repo, key: WorktreeKey, target: WorktreeKey, req: &MergeRequest) -> Msg {
+    Msg::Merged {
+        key,
+        target,
+        target_branch: req.target_branch.clone(),
+        result: merge::merge(repo, req).map_err(|e| e.to_string()),
+    }
+}
+
+/// Commit, push, open a PR → `Msg::Published`.
+pub fn publish(repo: &Repo, key: WorktreeKey, req: &PublishRequest) -> Msg {
+    Msg::Published {
+        key,
+        result: review::publish(repo, req),
+    }
+}
+
+/// Remove merged worktrees one after the other (git serialises worktree
+/// administration anyway) → `Msg::Cleaned`.
+pub fn clean_merged(repo: &Repo, targets: &[CleanTarget]) -> Msg {
+    let mut removed = Vec::new();
+    let mut failed = Vec::new();
+    for target in targets {
+        match merge::clean(repo, target) {
+            Ok(()) => removed.push(target.key.clone()),
+            Err(e) => failed.push((target.branch.clone(), e)),
+        }
+    }
+    Msg::Cleaned { removed, failed }
 }
 
 /// Lock (`Some(reason)`) or unlock (`None`) → `Msg::OpResult { refresh: true }`.
@@ -431,7 +618,11 @@ mod tests {
     fn spawn_sends_messages() {
         let (_tmp, root, repo) = repo();
         let (tx, rx) = mpsc::channel();
-        let worker = Worker::new(repo, 3, tx);
+        let config = Config {
+            recent_commits: 3,
+            ..Config::default()
+        };
+        let worker = Worker::new(repo, &config, tx);
         assert_eq!(
             worker.spawn(Effect::OpenUrl("u".into())),
             Some(Effect::OpenUrl("u".into()))

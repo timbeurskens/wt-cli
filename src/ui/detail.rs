@@ -7,8 +7,10 @@ use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use super::{display_path, theme, truncate, truncate_start};
-use crate::app::App;
-use crate::git::{FileChange, StatusSummary};
+use crate::app::{App, ClaudeStatus};
+use crate::claude::{self, ClaudeRun, RunState};
+use crate::git::{CommitInfo, FileChange, StatusSummary};
+use crate::github::{self, Checks, Review};
 use crate::meta::WorktreeMeta;
 use crate::model::{GitSnapshot, Load, Worktree};
 use crate::timefmt;
@@ -19,6 +21,8 @@ const LABEL_WIDTH: usize = 10;
 const MAX_CHANGES: usize = 10;
 /// Short sha length used for detached HEADs.
 const SHORT_SHA: usize = 7;
+/// At most this many lines of a Claude result are shown.
+const MAX_RESULT_LINES: usize = 8;
 
 /// Render the detail pane into `area`.
 pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -66,6 +70,7 @@ fn lines(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Lin
     let mut out = Vec::new();
     out.extend(markers(wt, meta));
     out.extend(facts(app, wt, meta, width));
+    out.extend(claude_section(app, wt, width));
     out.extend(about(meta));
     out.extend(snapshot_sections(app, wt, width));
     out
@@ -126,6 +131,18 @@ fn facts(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Lin
         out.push(field("upstream", upstream_spans(status)));
     }
     out.push(field("status", status_spans(&wt.snapshot)));
+    out.extend(pr_lines(app, wt, meta, width));
+    if let Some(merged) = &meta.merged {
+        let mut spans = vec![
+            Span::raw("into "),
+            Span::styled(merged.into.clone(), theme::branch()),
+            Span::styled(format!(" · {}", timefmt::date(merged.at)), theme::dim()),
+        ];
+        if wt.info.head.as_deref() != Some(merged.head.as_str()) {
+            spans.push(Span::styled("  (new commits since)", theme::warning()));
+        }
+        out.push(field("merged", spans));
+    }
 
     let mut dates = Vec::new();
     if let Some(ts) = meta.created_at {
@@ -141,6 +158,72 @@ fn facts(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Lin
     }
     if !dates.is_empty() {
         out.push(field("meta", dates));
+    }
+    out
+}
+
+/// `pr        #12 open · approved · ✓ checks passed` plus its title and the
+/// suggested state, if any.
+fn pr_lines(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Line<'static>> {
+    let Some(pr) = app.pr_of(wt) else {
+        return match (&app.github.error, wt.info.branch.is_some()) {
+            (Some(e), true) if !app.github.loaded => vec![field(
+                "pr",
+                vec![Span::styled(
+                    truncate(
+                        &format!("couldn't load: {e}"),
+                        width.saturating_sub(LABEL_WIDTH),
+                    )
+                    .into_owned(),
+                    theme::dim(),
+                )],
+            )],
+            _ => Vec::new(),
+        };
+    };
+    let mut spans = vec![
+        Span::styled(
+            format!("#{} ", pr.number),
+            theme::pr(pr.state).add_modifier(ratatui::style::Modifier::BOLD),
+        ),
+        Span::styled(pr.state.label(), theme::pr(pr.state)),
+    ];
+    if let Some(review) = pr.review.filter(|_| pr.state.is_open()) {
+        spans.push(Span::styled(" · ", theme::dim()));
+        let style = match review {
+            Review::Approved => theme::clean(),
+            Review::ChangesRequested => theme::error(),
+            Review::ReviewRequired => theme::warning(),
+        };
+        spans.push(Span::styled(review.label(), style));
+    }
+    if pr.checks != Checks::None && pr.state.is_open() {
+        spans.push(Span::styled(" · ", theme::dim()));
+        spans.push(Span::styled(
+            format!("{} {}", theme::checks_glyph(pr.checks), pr.checks.label()),
+            theme::checks(pr.checks),
+        ));
+    }
+    let mut out = vec![field("pr", spans)];
+    out.push(field(
+        "",
+        vec![Span::raw(
+            truncate(&pr.title, width.saturating_sub(LABEL_WIDTH)).into_owned(),
+        )],
+    ));
+    if let Some(state) = github::suggested_state(pr, meta.state) {
+        out.push(field(
+            "",
+            vec![
+                Span::styled("a ", theme::key()),
+                Span::styled("sets ", theme::dim()),
+                Span::styled(format!("{} {state}", state.icon()), theme::state(state)),
+                Span::styled(
+                    format!(" ({})", github::suggestion_reason(pr)),
+                    theme::dim(),
+                ),
+            ],
+        ));
     }
     out
 }
@@ -210,6 +293,116 @@ fn status_spans(snapshot: &Load<GitSnapshot>) -> Vec<Span<'static>> {
             spans
         }
     }
+}
+
+/// The worktree's Claude run: status line, prompt, then the current
+/// activity (running) or the result (finished). Empty without a run.
+fn claude_section(app: &App, wt: &Worktree, width: usize) -> Vec<Line<'static>> {
+    let run = match app.claude_status(&wt.info.key) {
+        None => return Vec::new(),
+        Some(ClaudeStatus::Starting) => {
+            return vec![
+                Line::default(),
+                Line::from(vec![
+                    Span::styled("Claude  ", theme::heading()),
+                    Span::styled(
+                        format!("{} starting…", theme::spinner(app.tick)),
+                        theme::claude(RunState::Running),
+                    ),
+                ]),
+            ];
+        }
+        Some(ClaudeStatus::Run(run)) => run,
+    };
+    let value_width = width.saturating_sub(LABEL_WIDTH);
+    let mut out = vec![Line::default(), claude_status_line(app, run)];
+    out.push(field(
+        "prompt",
+        vec![Span::raw(
+            truncate(&claude::first_line(&run.prompt), value_width).into_owned(),
+        )],
+    ));
+
+    if run.is_running() {
+        let activity = match &run.activity {
+            Some(a) => Span::raw(truncate(a, value_width).into_owned()),
+            None => Span::styled("thinking…", theme::dim()),
+        };
+        out.push(field("now", vec![activity]));
+        out.push(hint("x stops the run"));
+        return out;
+    }
+
+    let style = match run.state {
+        RunState::Failed | RunState::Interrupted => theme::error(),
+        _ => ratatui::style::Style::new(),
+    };
+    let result = run.result.as_deref().unwrap_or(match run.state {
+        RunState::Interrupted => "the process ended without reporting a result",
+        RunState::Stopped => "stopped before finishing",
+        _ => "",
+    });
+    let lines: Vec<&str> = result.trim().lines().collect();
+    for line in lines.iter().take(MAX_RESULT_LINES) {
+        out.push(Line::styled(format!("  {line}"), style));
+    }
+    let more = lines.len().saturating_sub(MAX_RESULT_LINES);
+    if more > 0 {
+        out.push(Line::styled(format!("  … {more} more lines"), theme::dim()));
+    }
+    if run.permission_denials > 0 {
+        let n = run.permission_denials;
+        let noun = if n == 1 {
+            "tool call was"
+        } else {
+            "tool calls were"
+        };
+        out.push(Line::styled(
+            format!("⚠ {n} {noun} denied — see claude_command in the config"),
+            theme::warning(),
+        ));
+    }
+    let resume = if run.session_id.is_some() {
+        "C continues the session · "
+    } else {
+        ""
+    };
+    out.push(Line::styled(
+        format!("{resume}c new prompt · x dismiss"),
+        theme::dim(),
+    ));
+    out
+}
+
+/// `Claude  ✻ done · 4m 12s · 12 turns · $0.43`.
+pub(super) fn claude_status_line(app: &App, run: &ClaudeRun) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled("Claude  ", theme::heading()),
+        Span::styled(
+            format!(
+                "{} {}",
+                theme::claude_glyph(run.state, app.tick),
+                run.state.label()
+            ),
+            theme::claude(run.state),
+        ),
+    ];
+    let mut facts = run.summary_facts(app.now);
+    if run.state.is_finished()
+        && let Some(finished) = run.finished_at
+    {
+        let age = timefmt::relative(app.now, finished);
+        facts.push(if age == "now" {
+            "just now".to_owned()
+        } else {
+            format!("{age} ago")
+        });
+    }
+    for fact in facts {
+        spans.push(Span::styled(" · ", theme::dim()));
+        spans.push(Span::styled(fact, theme::dim()));
+    }
+    Line::from(spans)
 }
 
 /// Purpose, tags, link and notes.
@@ -290,17 +483,25 @@ fn snapshot_sections(app: &App, wt: &Worktree, width: usize) -> Vec<Line<'static
         out.push(hint("no commits yet"));
     }
     let limit = app.config.recent_commits;
-    for commit in snap.commits.iter().take(limit) {
-        let age = timefmt::relative(app.now, commit.timestamp);
-        let prefix = format!("{} {age:>4}  ", commit.sha);
-        let subject = truncate(&commit.subject, width.saturating_sub(prefix.width())).into_owned();
-        out.push(Line::from(vec![
-            Span::styled(commit.sha.clone(), theme::sha()),
-            Span::styled(format!(" {age:>4}  "), theme::dim()),
-            Span::raw(subject),
-        ]));
-    }
+    out.extend(
+        snap.commits
+            .iter()
+            .take(limit)
+            .map(|c| commit_line(app.now, c, width)),
+    );
     out
+}
+
+/// `sha  age  subject`, the subject cut to fit `width`.
+pub(super) fn commit_line(now: i64, commit: &CommitInfo, width: usize) -> Line<'static> {
+    let age = timefmt::relative(now, commit.timestamp);
+    let prefix = format!("{} {age:>4}  ", commit.sha);
+    let subject = truncate(&commit.subject, width.saturating_sub(prefix.width())).into_owned();
+    Line::from(vec![
+        Span::styled(commit.sha.clone(), theme::sha()),
+        Span::styled(format!(" {age:>4}  "), theme::dim()),
+        Span::raw(subject),
+    ])
 }
 
 /// ` XY path` with coloured status letters; renames show `old → new`.
@@ -479,6 +680,89 @@ mod tests {
             joined.contains("main") && joined.contains("‖ paused"),
             "{joined}"
         );
+    }
+
+    #[test]
+    fn claude_section_for_finished_and_running_runs() {
+        let app = test_support::app_with_claude();
+        // feat/login: done.
+        let done = text(&lines(
+            &app,
+            &app.worktrees[1],
+            &app.meta_of(&app.worktrees[1].info.key),
+            80,
+        ));
+        for needle in [
+            "Claude  ✻ done · 3m 12s · 12 turns · $0.43 · just now",
+            "prompt    Make the login flow",
+            "  Result line 1",
+            "  Result line 8",
+            "  … 4 more lines",
+            "⚠ 2 tool calls were denied",
+            "C continues the session · c new prompt · x dismiss",
+        ] {
+            assert!(done.contains(needle), "missing {needle:?} in\n{done}");
+        }
+        assert!(!done.contains("Result line 9"), "{done}");
+
+        // spike: running, shows the current activity.
+        let running = text(&lines(
+            &app,
+            &app.worktrees[2],
+            &app.meta_of(&app.worktrees[2].info.key),
+            80,
+        ));
+        assert!(running.contains("running · 3m 20s"), "{running}");
+        assert!(
+            running.contains("now       Bash cargo test --workspace"),
+            "{running}"
+        );
+        assert!(running.contains("x stops the run"), "{running}");
+
+        // docs: no run, no section.
+        let none = text(&lines(
+            &app,
+            &app.worktrees[4],
+            &app.meta_of(&app.worktrees[4].info.key),
+            80,
+        ));
+        assert!(!none.contains("Claude"), "{none}");
+    }
+
+    #[test]
+    fn claude_section_interrupted_and_starting() {
+        let mut app = test_support::app_with_claude();
+        let mut run = test_support::claude_run(RunState::Interrupted);
+        run.result = None;
+        run.permission_denials = 0;
+        app.claude.insert(app.worktrees[1].info.key.clone(), run);
+        let out = text(&lines(
+            &app,
+            &app.worktrees[1],
+            &WorktreeMeta::default(),
+            80,
+        ));
+        assert!(out.contains("interrupted"), "{out}");
+        assert!(out.contains("ended without reporting a result"), "{out}");
+
+        // Starting (set through the real key flow) hides the old run.
+        app.selected = 0; // feat/login
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('c'),
+        ));
+        app.handle_paste("go");
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
+        assert!(app.claude_starting(&app.worktrees[1].info.key));
+        let out = text(&lines(
+            &app,
+            &app.worktrees[1],
+            &WorktreeMeta::default(),
+            80,
+        ));
+        assert!(out.contains("starting…"), "{out}");
+        assert!(!out.contains("interrupted"), "{out}");
     }
 
     #[test]

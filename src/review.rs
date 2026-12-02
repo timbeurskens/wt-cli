@@ -1,0 +1,497 @@
+//! The review queue's git side: what a worktree changed relative to its
+//! base, and publishing accepted work (commit → push → pull request).
+//!
+//! Local-only repositories accept by merging instead; see [`crate::merge`].
+
+use std::path::Path;
+
+use crate::git::{CommitInfo, Repo};
+use crate::github;
+
+/// Longest patch kept for display, in lines.
+pub const MAX_DIFF_LINES: usize = 20_000;
+/// At most this many commits since the base are listed.
+const MAX_COMMITS: usize = 50;
+
+/// Everything a worktree changed since it left its base.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewDiff {
+    /// The ref the diff is against (`main`, or `HEAD` without a base).
+    pub base: String,
+    /// Commits on the branch since the merge base, newest first.
+    pub commits: Vec<CommitInfo>,
+    /// Untracked files (not part of `patch`).
+    pub untracked: Vec<String>,
+    /// Unified diff of tracked files: merge base → working tree.
+    pub patch: Vec<String>,
+    /// `patch` was cut at [`MAX_DIFF_LINES`].
+    pub truncated: bool,
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl ReviewDiff {
+    /// No commits, no tracked changes and no untracked files.
+    pub fn is_empty(&self) -> bool {
+        self.commits.is_empty() && self.patch.is_empty() && self.untracked.is_empty()
+    }
+}
+
+/// Diff of the worktree at `path` against the merge base of `base` and
+/// HEAD: committed *and* uncommitted work, which is what a Claude run leaves
+/// behind. Without a usable base the diff is against HEAD.
+pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<ReviewDiff> {
+    let git = repo.git.at(path);
+    let has_head = git
+        .try_run(["rev-parse", "--verify", "-q", "HEAD"])?
+        .is_some();
+    let merge_base = match base.filter(|_| has_head) {
+        Some(base) => git
+            .try_run(["merge-base", base, "HEAD"])?
+            .map(|out| out.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        None => None,
+    };
+    let (label, from) = match (&merge_base, base) {
+        (Some(mb), Some(base)) => (base.to_owned(), Some(mb.clone())),
+        _ if has_head => ("HEAD".to_owned(), Some("HEAD".to_owned())),
+        _ => ("(no commits)".to_owned(), None),
+    };
+
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+    ];
+    if let Some(from) = &from {
+        args.push(from);
+    }
+    args.push("--");
+
+    // Independent of each other: run them side by side.
+    let (commits, (patch_text, untracked)) = rayon::join(
+        || match &merge_base {
+            Some(mb) => repo.log(path, &format!("{mb}..HEAD"), MAX_COMMITS),
+            None => Ok(Vec::new()),
+        },
+        || {
+            rayon::join(
+                || git.run(&args),
+                || git.run(["ls-files", "--others", "--exclude-standard", "-z"]),
+            )
+        },
+    );
+    let mut diff = parse_patch(&patch_text?);
+    diff.base = label;
+    diff.commits = commits?;
+    diff.untracked = untracked?
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok(diff)
+}
+
+/// Split a unified diff into lines and count files and +/- lines.
+pub fn parse_patch(text: &str) -> ReviewDiff {
+    let mut diff = ReviewDiff::default();
+    for line in text.lines() {
+        if line.starts_with("diff --git ") {
+            diff.files += 1;
+        } else if line.starts_with('+') && !line.starts_with("+++ ") {
+            diff.added += 1;
+        } else if line.starts_with('-') && !line.starts_with("--- ") {
+            diff.removed += 1;
+        }
+        if diff.patch.len() < MAX_DIFF_LINES {
+            diff.patch.push(line.to_owned());
+        } else {
+            diff.truncated = true;
+        }
+    }
+    diff
+}
+
+// ----------------------------------------------------------- publishing
+
+/// Accepted work to publish as a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishRequest {
+    pub path: std::path::PathBuf,
+    pub branch: String,
+    /// PR base branch (without remote prefix), if known.
+    pub base: Option<String>,
+    /// PR title, and the commit message for uncommitted changes.
+    pub title: String,
+    pub body: String,
+}
+
+/// What publishing did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishOutcome {
+    pub committed: bool,
+    /// Remote pushed to.
+    pub remote: String,
+    pub pr_url: String,
+    /// A new PR was opened (else an open one was reused).
+    pub created: bool,
+}
+
+/// Commit any uncommitted changes, push the branch (setting its upstream
+/// when it has none) and open a pull request — or reuse the open one.
+pub fn publish(repo: &Repo, req: &PublishRequest) -> Result<PublishOutcome, String> {
+    publish_with(github::GH, repo, req)
+}
+
+/// [`publish`] with an explicit `gh` program.
+pub fn publish_with(gh: &str, repo: &Repo, req: &PublishRequest) -> Result<PublishOutcome, String> {
+    let git = repo.git.at(&req.path);
+    let err = |e: crate::Error| e.to_string();
+    let status = repo.status(&req.path).map_err(err)?;
+    if status.conflicted > 0 {
+        return Err(format!("{} has unresolved conflicts", req.branch));
+    }
+    // Before committing anything: without a remote there is nothing to do.
+    let remote = pick_remote(&git.run(["remote"]).map_err(err)?)
+        .ok_or("this repository has no remote to push to — merge locally with m instead")?;
+    let committed = !status.is_clean();
+    if committed {
+        git.run(["add", "-A"]).map_err(err)?;
+        git.run(["commit", "--quiet", "-m", &req.title])
+            .map_err(err)?;
+    }
+    if status.upstream.is_some() {
+        git.run(["push", "--quiet"]).map_err(err)?;
+    } else {
+        git.run(["push", "--quiet", "--set-upstream", &remote, &req.branch])
+            .map_err(err)?;
+    }
+    let open = github::for_branch_with(gh, &req.path, &req.branch)
+        .map_err(|e| format!("pushed, but looking up the PR failed: {e}"))?
+        .filter(|pr| pr.state.is_open());
+    let (pr_url, created) = match open {
+        Some(pr) => (pr.url, false),
+        None => (
+            github::create_pr(
+                gh,
+                &req.path,
+                &req.branch,
+                req.base.as_deref(),
+                &req.title,
+                &req.body,
+            )
+            .map_err(|e| format!("pushed, but opening the PR failed: {e}"))?,
+            true,
+        ),
+    };
+    Ok(PublishOutcome {
+        committed,
+        remote,
+        pr_url,
+        created,
+    })
+}
+
+/// `origin` if present, else the first remote listed by `git remote`.
+fn pick_remote(listing: &str) -> Option<String> {
+    let remotes: Vec<&str> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .collect();
+    remotes
+        .iter()
+        .find(|r| **r == "origin")
+        .or_else(|| remotes.first())
+        .map(|r| (*r).to_owned())
+}
+
+/// Whether the repository has any remote (decides between publishing a PR
+/// and merging locally).
+pub fn has_remote(repo: &Repo) -> bool {
+    repo.git
+        .run(["remote"])
+        .is_ok_and(|out| pick_remote(&out).is_some())
+}
+
+/// PR body for work done by Claude: the purpose, the prompt (quoted) and
+/// Claude's own summary.
+pub fn pr_body(purpose: &str, prompt: Option<&str>, result: Option<&str>) -> String {
+    let mut body = String::new();
+    if !purpose.trim().is_empty() {
+        body.push_str(purpose.trim());
+        body.push_str("\n\n");
+    }
+    if let Some(prompt) = prompt.map(str::trim).filter(|p| !p.is_empty()) {
+        body.push_str("Prompt given to Claude Code:\n\n");
+        for line in prompt.lines() {
+            body.push_str("> ");
+            body.push_str(line);
+            body.push('\n');
+        }
+        body.push('\n');
+    }
+    if let Some(result) = result.map(str::trim).filter(|r| !r.is_empty()) {
+        body.push_str("Claude's summary:\n\n");
+        body.push_str(result);
+        body.push('\n');
+    }
+    body.trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    const PATCH: &str = "diff --git a/a.rs b/a.rs
+index 1..2 100644
+--- a/a.rs
++++ b/a.rs
+@@ -1,2 +1,2 @@
+-old
++new
++more
+ same
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1 +0,0 @@
+-gone
+";
+
+    #[test]
+    fn patch_counts() {
+        let d = parse_patch(PATCH);
+        assert_eq!((d.files, d.added, d.removed), (2, 2, 2));
+        assert_eq!(d.patch.len(), PATCH.lines().count());
+        assert!(!d.truncated);
+        assert_eq!(parse_patch("").patch, Vec::<String>::new());
+    }
+
+    #[test]
+    fn patch_is_capped() {
+        let big = "+x\n".repeat(MAX_DIFF_LINES + 5);
+        let d = parse_patch(&big);
+        assert_eq!(d.patch.len(), MAX_DIFF_LINES);
+        assert!(d.truncated);
+        assert_eq!(d.added, MAX_DIFF_LINES + 5, "counts cover everything");
+    }
+
+    #[test]
+    fn remote_choice() {
+        assert_eq!(pick_remote(""), None);
+        assert_eq!(pick_remote("upstream\norigin\n").as_deref(), Some("origin"));
+        assert_eq!(pick_remote("fork\n").as_deref(), Some("fork"));
+    }
+
+    #[test]
+    fn body_layout() {
+        assert_eq!(pr_body("", None, None), "");
+        let body = pr_body("Login", Some("fix it\nplease"), Some("Done."));
+        assert_eq!(
+            body,
+            "Login\n\nPrompt given to Claude Code:\n\n> fix it\n> please\n\nClaude's summary:\n\nDone."
+        );
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Fake `gh`: `pr list` answers from `$dir/prs.json`, `pr create`
+    /// records its arguments and prints a URL.
+    fn fake_gh(dir: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 d='{}'\n\
+                 case \"$1 $2\" in\n\
+                 'pr list') cat \"$d/prs.json\" ;;\n\
+                 'pr create') printf '%s\\n' \"$@\" > \"$d/create-args\"; echo 'https://github.com/o/r/pull/77' ;;\n\
+                 *) exit 1 ;;\n\
+                 esac\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script.display().to_string()
+    }
+
+    #[test]
+    fn publish_commits_pushes_and_opens_or_reuses_a_pr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = base.join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        for (k, v) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&root, &["config", k, v]);
+        }
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        let remote = base.join("remote.git");
+        git(&base, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(
+            &root,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git(&root, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        std::fs::write(base.join("prs.json"), "[]").unwrap();
+        let gh = fake_gh(&base);
+        let repo = Repo::discover(&root).unwrap();
+        assert!(has_remote(&repo));
+        let req = PublishRequest {
+            path: root.clone(),
+            branch: "feat".into(),
+            base: Some("main".into()),
+            title: "Add b".into(),
+            body: "Body".into(),
+        };
+
+        let out = publish_with(&gh, &repo, &req).unwrap();
+        assert!(out.committed && out.created);
+        assert_eq!(out.remote, "origin");
+        assert_eq!(out.pr_url, "https://github.com/o/r/pull/77");
+        let args = std::fs::read_to_string(base.join("create-args")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "pr", "create", "--head", "feat", "--title", "Add b", "--body", "Body", "--base",
+                "main"
+            ]
+        );
+        assert!(repo.status(&root).unwrap().is_clean());
+        let pushed = Command::new("git")
+            .args([
+                "--git-dir",
+                remote.to_str().unwrap(),
+                "log",
+                "--format=%s",
+                "-1",
+                "feat",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&pushed.stdout), "Add b\n");
+
+        // Second time: upstream set, an open PR exists → reused, nothing to commit.
+        let head = String::from_utf8(
+            Command::new("git")
+                .args(["-C", root.to_str().unwrap(), "rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("prs.json"),
+            format!(
+                r#"[{{"number": 77, "url": "https://github.com/o/r/pull/77", "state": "OPEN",
+                      "headRefName": "feat", "headRefOid": "{}"}}]"#,
+                head.trim()
+            ),
+        )
+        .unwrap();
+        std::fs::remove_file(base.join("create-args")).unwrap();
+        let out = publish_with(&gh, &repo, &req).unwrap();
+        assert!(!out.committed && !out.created);
+        assert_eq!(out.pr_url, "https://github.com/o/r/pull/77");
+        assert!(!base.join("create-args").exists(), "no second PR");
+    }
+
+    #[test]
+    fn publish_without_remote_points_to_merging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        let repo = Repo::discover(&root).unwrap();
+        std::fs::write(root.join("dirty.txt"), "x\n").unwrap();
+        let req = PublishRequest {
+            path: root.clone(),
+            branch: "main".into(),
+            base: None,
+            title: "t".into(),
+            body: String::new(),
+        };
+        let err = publish_with("/nonexistent/gh", &repo, &req).unwrap_err();
+        assert!(
+            err.contains("no remote") && err.contains("merge locally"),
+            "{err}"
+        );
+        assert!(!repo.status(&root).unwrap().is_clean(), "nothing committed");
+    }
+
+    #[test]
+    fn diff_covers_commits_uncommitted_and_untracked_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        git(&root, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "add b"]);
+        std::fs::write(root.join("a.txt"), "a2\n").unwrap();
+        std::fs::write(root.join("new.txt"), "n\n").unwrap();
+        let repo = Repo::discover(&root).unwrap();
+
+        let d = load(&repo, &root, Some("main")).unwrap();
+        assert_eq!(d.base, "main");
+        assert_eq!(d.commits.len(), 1);
+        assert_eq!(d.commits[0].subject, "add b");
+        assert_eq!(d.untracked, ["new.txt"]);
+        assert_eq!((d.files, d.added, d.removed), (2, 2, 1));
+        assert!(!d.is_empty());
+
+        let d = load(&repo, &root, None).unwrap();
+        assert_eq!(d.base, "HEAD");
+        assert_eq!(d.commits, Vec::new());
+        assert_eq!(d.files, 1, "only the uncommitted change");
+
+        let d = load(&repo, &root, Some("no-such-ref")).unwrap();
+        assert_eq!(d.base, "HEAD", "unusable base falls back to HEAD");
+        assert!(!has_remote(&repo));
+    }
+}

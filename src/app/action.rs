@@ -6,9 +6,13 @@
 
 use std::path::PathBuf;
 
+use crate::claude::ClaudeRun;
 use crate::git::{NewWorktree, WorktreeInfo};
+use crate::github::{PrError, PullRequest};
+use crate::merge::{CleanTarget, MergeOutcome, MergeRequest};
 use crate::meta::{MetaFile, WorktreeMeta};
 use crate::model::{GitSnapshot, WorktreeKey};
+use crate::review::{PublishOutcome, PublishRequest, ReviewDiff};
 
 /// Work for the runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +60,53 @@ pub enum Effect {
     /// Copy text to the system clipboard via OSC 52
     /// (`crossterm::clipboard::CopyToClipboard`), which also works over SSH.
     CopyToClipboard(String),
+    /// Read the Claude run of each worktree → one [`Msg::Claude`] each,
+    /// echoing the epoch (see `App::claude_epoch`).
+    LoadClaude(Vec<(WorktreeKey, u64)>),
+    /// Start a detached headless Claude run in `path` (continuing session
+    /// `resume` if given) → [`Msg::ClaudeStarted`], then [`Msg::ClaudeExited`]
+    /// once the process ends.
+    StartClaude {
+        key: WorktreeKey,
+        path: PathBuf,
+        prompt: String,
+        resume: Option<String>,
+    },
+    /// Stop the running Claude run of `key` → [`Msg::Claude`] with the state
+    /// read back afterwards (errors → `Msg::OpResult { label: "stop Claude" }`).
+    StopClaude { key: WorktreeKey, epoch: u64 },
+    /// Delete the record of a finished run → `Msg::Claude { result: Ok(None) }`
+    /// (errors → `Msg::OpResult`).
+    DismissClaude { key: WorktreeKey, epoch: u64 },
+    /// Open Claude Code interactively in `path` with the TUI suspended,
+    /// resuming `session` if given → `Msg::OpResult { label: "claude",
+    /// refresh: true }` (silent on success, like the shell).
+    OpenClaude {
+        path: PathBuf,
+        session: Option<String>,
+    },
+    /// Fetch pull requests with `gh` → [`Msg::Prs`].
+    LoadPrs,
+    /// Load what the worktree at `path` changed since `base` → [`Msg::Diff`].
+    LoadDiff {
+        key: WorktreeKey,
+        path: PathBuf,
+        base: Option<String>,
+    },
+    /// Merge `key`'s branch into the worktree `target` → [`Msg::Merged`].
+    Merge {
+        key: WorktreeKey,
+        target: WorktreeKey,
+        req: MergeRequest,
+    },
+    /// Commit, push and open (or reuse) a PR → [`Msg::Published`].
+    Publish {
+        key: WorktreeKey,
+        req: PublishRequest,
+    },
+    /// Remove merged worktrees with their branches, one after the other →
+    /// [`Msg::Cleaned`].
+    CleanMerged(Vec<CleanTarget>),
 }
 
 /// Results and events fed back into `App::handle_msg`.
@@ -95,6 +146,49 @@ pub enum Msg {
     /// in a shell opened with `t`) are picked up instead of being overwritten
     /// by the next save.
     Meta(Result<MetaFile, String>),
+    /// A Claude run (re-)read from disk: `Ok(None)` = no run. Ignored unless
+    /// `epoch` is the worktree's current Claude epoch (a mutation since the
+    /// read was requested makes it stale).
+    Claude {
+        key: WorktreeKey,
+        epoch: u64,
+        result: Result<Option<ClaudeRun>, String>,
+    },
+    /// Outcome of [`Effect::StartClaude`].
+    ClaudeStarted {
+        key: WorktreeKey,
+        result: Result<ClaudeRun, String>,
+    },
+    /// The Claude process started by this TUI for `key` has exited.
+    ClaudeExited {
+        key: WorktreeKey,
+    },
+    /// Outcome of [`Effect::LoadPrs`].
+    Prs(Result<Vec<PullRequest>, PrError>),
+    /// Outcome of [`Effect::LoadDiff`] (`path` echoed to drop stale results).
+    Diff {
+        key: WorktreeKey,
+        path: PathBuf,
+        result: Result<ReviewDiff, String>,
+    },
+    /// Outcome of [`Effect::Merge`].
+    Merged {
+        key: WorktreeKey,
+        target: WorktreeKey,
+        target_branch: String,
+        result: Result<MergeOutcome, String>,
+    },
+    /// Outcome of [`Effect::Publish`].
+    Published {
+        key: WorktreeKey,
+        result: Result<PublishOutcome, String>,
+    },
+    /// Outcome of [`Effect::CleanMerged`]: removed keys and `(name, error)`
+    /// of the ones that failed.
+    Cleaned {
+        removed: Vec<WorktreeKey>,
+        failed: Vec<(String, String)>,
+    },
     /// Periodic tick (~4 Hz) with the current unix time.
     Tick {
         now: i64,

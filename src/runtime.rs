@@ -15,6 +15,7 @@ use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 
 use crate::app::{App, AppInit, Effect, Msg};
+use crate::claude;
 use crate::config::Config;
 use crate::timefmt;
 use crate::tui::Tui;
@@ -43,17 +44,23 @@ pub fn run(options: RunOptions) -> anyhow::Result<Option<PathBuf>> {
     let RunOptions { start_dir, config } = options;
     let workspace = Workspace::open(&start_dir, config)?;
     let meta = workspace.load_meta()?;
+    // Two git probes before the first frame: run them side by side.
+    let (default_base, has_remote) = rayon::join(
+        || workspace.default_base(),
+        || crate::review::has_remote(&workspace.repo),
+    );
     let app = App::new(AppInit {
         repo_name: workspace.repo.name.clone(),
         path_ctx: workspace.path_context(),
         config: workspace.config.clone(),
-        default_base: workspace.default_base(),
+        default_base,
         meta,
         now: timefmt::now(),
+        has_remote,
     });
 
     let (tx, rx) = mpsc::channel();
-    let worker = Worker::new(workspace.repo.clone(), workspace.config.recent_commits, tx);
+    let worker = Worker::new(workspace.repo.clone(), &workspace.config, tx);
     let tui = Tui::new().context("failed to initialise the terminal")?;
     let mut runtime = Runtime {
         app,
@@ -177,6 +184,11 @@ impl Runtime {
                 .err()
                 .map(|e| op_result("editor", Err(e), false)),
             Effect::OpenShell(path) => Some(op_result("shell", self.open_shell(&path)?, true)),
+            Effect::OpenClaude { path, session } => Some(op_result(
+                "claude",
+                self.open_claude(&path, session.as_deref())?,
+                true,
+            )),
             Effect::EditNotes { key, initial } => Some(Msg::NotesEdited {
                 key,
                 result: self.edit_notes(&initial)?,
@@ -196,7 +208,16 @@ impl Runtime {
             | Effect::Create { .. }
             | Effect::Remove { .. }
             | Effect::Prune
-            | Effect::SetLock { .. } => None,
+            | Effect::SetLock { .. }
+            | Effect::LoadClaude(_)
+            | Effect::StartClaude { .. }
+            | Effect::StopClaude { .. }
+            | Effect::DismissClaude { .. }
+            | Effect::LoadPrs
+            | Effect::LoadDiff { .. }
+            | Effect::Merge { .. }
+            | Effect::Publish { .. }
+            | Effect::CleanMerged(_) => None,
         };
         Ok(msg)
     }
@@ -214,14 +235,27 @@ impl Runtime {
 
     fn open_shell(&mut self, dir: &Path) -> io::Result<Result<(), String>> {
         let shell = self.app.config.shell_program();
-        // A shell's exit status reflects the last command the user ran, so
-        // only a failure to start it counts as an error.
+        self.run_interactive(&[shell], dir)
+    }
+
+    /// Interactive Claude Code in `dir` (resuming `session`), TUI suspended.
+    fn open_claude(&mut self, dir: &Path, session: Option<&str>) -> io::Result<Result<(), String>> {
+        let argv = claude::interactive_argv(&self.app.config.claude_argv(), session);
+        self.run_interactive(&argv, dir)
+    }
+
+    /// Run an interactive program (shell, Claude) in `dir` with the TUI
+    /// suspended. Its exit status reflects whatever the user did last, so
+    /// only a failure to start it counts as an error.
+    fn run_interactive(&mut self, argv: &[String], dir: &Path) -> io::Result<Result<(), String>> {
         self.tui.run_suspended(|| {
-            Command::new(&shell)
+            let (program, rest) = argv.split_first().ok_or("nothing to run")?;
+            Command::new(program)
+                .args(rest)
                 .current_dir(dir)
                 .status()
                 .map(drop)
-                .map_err(|e| format!("cannot start {shell}: {e}"))
+                .map_err(|e| format!("cannot start {program}: {e}"))
         })
     }
 
