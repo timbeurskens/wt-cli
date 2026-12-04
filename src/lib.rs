@@ -11,13 +11,16 @@
 //!  workspace.rs               blocking façade combining repo + config + metadata
 //!  git/*, meta/*, config.rs   git plumbing, metadata store, configuration
 //!  claude.rs                  detached headless Claude Code runs per worktree
+//!  compose.rs                 commit messages / PRs written by Claude in the user's style
 //!  github.rs, merge.rs        PRs/CI via `gh`; local merges between worktrees
+//!  sync.rs                    push, pull, rebase and branch switches per worktree
 //!  model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs, fsutil.rs   leaf utilities
 //! ```
 
 pub mod app;
 pub mod claude;
 pub mod cli;
+pub mod compose;
 pub mod config;
 pub mod error;
 pub mod fsutil;
@@ -30,6 +33,9 @@ pub mod model;
 pub mod review;
 pub mod runtime;
 pub mod shell;
+pub mod sync;
+#[cfg(test)]
+mod testutil;
 pub mod timefmt;
 pub mod tui;
 pub mod ui;

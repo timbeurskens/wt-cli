@@ -175,6 +175,7 @@ impl Harness {
                 Effect::DismissClaude { key, epoch } => {
                     vec![worker::dismiss_claude(repo, key, epoch)]
                 }
+                Effect::Sync { key, path, op } => vec![worker::sync(repo, key, &path, op)],
                 other => {
                     self.local.push(other);
                     Vec::new()
@@ -583,4 +584,63 @@ fn ctrl_c_and_q_quit() {
     h.key(KeyCode::Char('q'));
     assert!(h.app.should_quit);
     h.render();
+}
+
+#[test]
+fn switch_branch_and_rebase_from_the_tui() {
+    let mut h = Harness::new();
+    git(&h.root, &["branch", "topic"]);
+    h.key(KeyCode::Char('r'));
+    assert_eq!(h.selected_name().as_deref(), Some("main"));
+
+    // Create a new branch in the main worktree, then switch to an existing one.
+    h.key(KeyCode::Char('b'));
+    assert!(matches!(h.app.mode, Mode::SwitchBranch(_)));
+    assert_contains(&h.render()[0], "Switch branch · main");
+    h.chars("feature");
+    assert_contains(&h.render()[0], "checks out the remote branch feature");
+    h.key(KeyCode::Enter);
+    assert!(matches!(h.app.mode, Mode::Normal), "{:?}", h.app.mode);
+    assert_eq!(git(&h.root, &["branch", "--show-current"]), "feature\n");
+    assert_eq!(h.selected_name().as_deref(), Some("feature"));
+    assert_contains(&h.render()[0], "main: created branch feature");
+
+    h.key(KeyCode::Char('b'));
+    h.chars("topic");
+    h.key(KeyCode::Enter);
+    assert_eq!(git(&h.root, &["branch", "--show-current"]), "topic\n");
+
+    // main moves on; rebasing topic onto it replays topic's commit.
+    std::fs::write(h.root.join("t.txt"), "t\n").unwrap();
+    git(&h.root, &["add", "."]);
+    git(&h.root, &["commit", "-q", "-m", "topic work"]);
+    git(&h.root, &["update-ref", "refs/heads/main", "feature"]);
+    let other = h.root.parent().unwrap().join("other");
+    git(
+        &h.root,
+        &["worktree", "add", "-q", other.to_str().unwrap(), "main"],
+    );
+    std::fs::write(other.join("m.txt"), "m\n").unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-q", "-m", "main work"]);
+    h.key(KeyCode::Char('r'));
+    let topic = h
+        .app
+        .view
+        .iter()
+        .position(|&i| h.app.worktrees[i].info.branch.as_deref() == Some("topic"));
+    h.app.selected = topic.expect("topic listed");
+
+    h.key(KeyCode::Char('B'));
+    assert!(matches!(
+        h.app.mode,
+        Mode::Confirm {
+            kind: ConfirmKind::Rebase { .. },
+            ..
+        }
+    ));
+    assert_contains(&h.render()[0], "Rebase topic onto main?");
+    h.key(KeyCode::Char('y'));
+    assert_contains(&h.render()[0], "rebased onto main (1 new commit there)");
+    assert!(h.root.join("m.txt").exists() && h.root.join("t.txt").exists());
 }

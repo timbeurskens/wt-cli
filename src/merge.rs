@@ -7,11 +7,13 @@
 //! that conflicts is rolled back (`git reset --merge`) with the conflicting
 //! files reported, so the target is exactly as it was.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::git::{Repo, WorktreeInfo};
+use crate::compose::Writer;
+use crate::git::{Git, Repo, WorktreeInfo};
 use crate::meta::{MergeRecord, WorkState, WorktreeMeta};
 use crate::model::WorktreeKey;
 
@@ -88,8 +90,8 @@ pub struct MergeRequest {
     pub target_path: std::path::PathBuf,
     pub target_branch: String,
     pub style: MergeStyle,
-    /// Commit uncommitted changes in the source first, with this message.
-    /// `None`: a dirty source is refused.
+    /// Commit uncommitted changes in the source first, with this message
+    /// (or one the [`Writer`] writes). `None`: a dirty source is refused.
     pub commit_first: Option<String>,
     /// Message of the merge (or squash) commit.
     pub message: String,
@@ -98,12 +100,17 @@ pub struct MergeRequest {
 /// A successful merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeOutcome {
+    /// The source branch that was merged.
+    pub branch: String,
     /// Uncommitted source changes were committed first.
     pub committed: bool,
     /// Source commit that was merged.
     pub merged_head: String,
     /// Commits of the source that were new to the target.
     pub commits: usize,
+    /// Things worth knowing that did not stop the merge (e.g. Claude could
+    /// not write the commit message).
+    pub notes: Vec<String>,
 }
 
 /// Why a merge did not happen. In every case the target is unchanged.
@@ -126,15 +133,11 @@ impl std::fmt::Display for MergeError {
             Self::SourceDirty { branch } => {
                 write!(f, "{branch} has uncommitted changes — commit them first")
             }
-            Self::Conflict { files } => {
-                let shown: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
-                let more = files.len().saturating_sub(shown.len());
-                write!(f, "merge conflicts in {}", shown.join(", "))?;
-                if more > 0 {
-                    write!(f, " and {more} more")?;
-                }
-                f.write_str(" — merge aborted, nothing changed")
-            }
+            Self::Conflict { files } => write!(
+                f,
+                "merge conflicts in {} — merge aborted, nothing changed",
+                file_list(files)
+            ),
         }
     }
 }
@@ -146,7 +149,8 @@ impl From<crate::Error> for MergeError {
 }
 
 /// Merge `req.source_branch` into the target worktree. See the module docs.
-pub fn merge(repo: &Repo, req: &MergeRequest) -> Result<MergeOutcome, MergeError> {
+/// `writer` may write the message for committing uncommitted changes first.
+pub fn merge(repo: &Repo, req: &MergeRequest, writer: &Writer) -> Result<MergeOutcome, MergeError> {
     if req.source_branch == req.target_branch {
         return Err(MergeError::Refused(
             "source and target are the same branch".to_owned(),
@@ -173,16 +177,18 @@ pub fn merge(repo: &Repo, req: &MergeRequest) -> Result<MergeOutcome, MergeError
             req.source_branch
         )));
     }
+    let mut notes = Vec::new();
     let committed = if source_status.is_clean() {
         false
     } else {
-        let Some(message) = &req.commit_first else {
+        let Some(fallback) = &req.commit_first else {
             return Err(MergeError::SourceDirty {
                 branch: req.source_branch.clone(),
             });
         };
         source.run(["add", "-A"])?;
-        source.run(["commit", "--quiet", "-m", message])?;
+        let message = writer.commit_message(&source, fallback, &mut notes);
+        source.run(["commit", "--quiet", "-m", &message])?;
         true
     };
 
@@ -222,22 +228,18 @@ pub fn merge(repo: &Repo, req: &MergeRequest) -> Result<MergeOutcome, MergeError
         return Err(roll_back(repo, &req.target_path, e));
     }
     Ok(MergeOutcome {
+        branch: req.source_branch.clone(),
         committed,
         merged_head: head,
         commits,
+        notes,
     })
 }
 
 /// Undo a failed merge in `target` and classify the failure.
 fn roll_back(repo: &Repo, target: &Path, error: crate::Error) -> MergeError {
     let git = repo.git.at(target);
-    let files: Vec<String> = git
-        .run(["diff", "--name-only", "--diff-filter=U", "-z"])
-        .unwrap_or_default()
-        .split('\0')
-        .filter(|f| !f.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let files = conflicted_files(&git);
     // Restores the index and work tree as they were before the merge (the
     // target was clean, so nothing of the user's is lost). Harmless when
     // git already refused before touching anything.
@@ -250,6 +252,27 @@ fn roll_back(repo: &Repo, target: &Path, error: crate::Error) -> MergeError {
     } else {
         MergeError::Conflict { files }
     }
+}
+
+/// Files with unresolved conflicts in the worktree of `git`.
+pub(crate) fn conflicted_files(git: &Git) -> Vec<String> {
+    git.run(["diff", "--name-only", "--diff-filter=U", "-z"])
+        .unwrap_or_default()
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `a, b, c, d, e and 2 more`: the first five of `files`.
+pub(crate) fn file_list(files: &[String]) -> String {
+    let shown: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
+    let more = files.len().saturating_sub(shown.len());
+    let mut out = shown.join(", ");
+    if more > 0 {
+        let _ = write!(out, " and {more} more");
+    }
+    out
 }
 
 // ----------------------------------------------------------- decisions
@@ -331,6 +354,7 @@ pub fn mark_merged(
 ) -> bool {
     meta.merged = Some(MergeRecord {
         into: target_branch.to_owned(),
+        branch: outcome.branch.clone(),
         head: outcome.merged_head.clone(),
         at: now,
     });
@@ -377,7 +401,12 @@ pub fn cleanable(
     }
     let branch = info.branch.as_ref()?;
     let head = info.head.as_deref()?;
-    let reason = if let Some(m) = meta.merged.as_ref().filter(|m| m.head == head) {
+    // A record of another branch says nothing about the one checked out now.
+    let merged = meta
+        .merged
+        .as_ref()
+        .filter(|m| m.branch.is_empty() || m.branch == *branch);
+    let reason = if let Some(m) = merged.filter(|m| m.head == head) {
         format!("merged into {}", m.into)
     } else if let Some(pr) = pr.filter(|p| p.state == crate::github::PrState::Merged) {
         if pr.head_oid != head {
@@ -387,7 +416,7 @@ pub fn cleanable(
             )));
         }
         format!("PR #{} merged", pr.number)
-    } else if meta.merged.is_some() {
+    } else if merged.is_some() {
         return Some(Err(
             "merged, but the branch has new commits since".to_owned()
         ));
@@ -442,36 +471,10 @@ pub fn clean(repo: &Repo, target: &CleanTarget) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::process::Command;
 
     use super::*;
     use crate::git::NewWorktree;
-
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "init.defaultBranch=main",
-            ])
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
+    use crate::testutil::git;
 
     /// Repo on `main` with `a.txt`, plus a linked worktree on `feat`.
     fn setup() -> (tempfile::TempDir, Repo, PathBuf, PathBuf) {
@@ -521,7 +524,12 @@ mod tests {
     fn commits_dirty_source_then_merges_with_a_merge_commit() {
         let (_tmp, repo, root, feat) = setup();
         std::fs::write(feat.join("b.txt"), "b\n").unwrap();
-        let out = merge(&repo, &req(&root, &feat, MergeStyle::Merge)).unwrap();
+        let out = merge(
+            &repo,
+            &req(&root, &feat, MergeStyle::Merge),
+            &Writer::default(),
+        )
+        .unwrap();
         assert!(out.committed);
         assert_eq!(out.commits, 1);
         assert_eq!(out.merged_head, git(&feat, &["rev-parse", "HEAD"]).trim());
@@ -535,7 +543,12 @@ mod tests {
     fn fast_forward_and_squash() {
         let (_tmp, repo, root, feat) = setup();
         std::fs::write(feat.join("b.txt"), "b\n").unwrap();
-        merge(&repo, &req(&root, &feat, MergeStyle::Ff)).unwrap();
+        merge(
+            &repo,
+            &req(&root, &feat, MergeStyle::Ff),
+            &Writer::default(),
+        )
+        .unwrap();
         assert_eq!(
             subjects(&root)[0],
             "Add b",
@@ -550,7 +563,7 @@ mod tests {
         git(&feat, &["commit", "-q", "-m", "wip 2"]);
         let mut squash = req(&root, &feat, MergeStyle::Squash);
         squash.message = "Squashed work".into();
-        let out = merge(&repo, &squash).unwrap();
+        let out = merge(&repo, &squash, &Writer::default()).unwrap();
         assert_eq!(out.commits, 2);
         assert!(!out.committed);
         assert_eq!(subjects(&root)[..2], ["Squashed work", "Add b"]);
@@ -564,7 +577,12 @@ mod tests {
         std::fs::write(root.join("m.txt"), "m\n").unwrap();
         git(&root, &["add", "."]);
         git(&root, &["commit", "-q", "-m", "main moves"]);
-        let err = merge(&repo, &req(&root, &feat, MergeStyle::Ff)).unwrap_err();
+        let err = merge(
+            &repo,
+            &req(&root, &feat, MergeStyle::Ff),
+            &Writer::default(),
+        )
+        .unwrap_err();
         assert!(
             matches!(&err, MergeError::Refused(m) if m.contains("diverged")),
             "{err:?}"
@@ -579,7 +597,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), "one\nMAIN\nthree\n").unwrap();
         git(&root, &["commit", "-q", "-am", "main edit"]);
         for style in [MergeStyle::Merge, MergeStyle::Squash] {
-            let err = merge(&repo, &req(&root, &feat, style)).unwrap_err();
+            let err = merge(&repo, &req(&root, &feat, style), &Writer::default()).unwrap_err();
             assert_eq!(
                 err,
                 MergeError::Conflict {
@@ -602,7 +620,12 @@ mod tests {
     #[test]
     fn refusals() {
         let (_tmp, repo, root, feat) = setup();
-        let err = merge(&repo, &req(&root, &feat, MergeStyle::Merge)).unwrap_err();
+        let err = merge(
+            &repo,
+            &req(&root, &feat, MergeStyle::Merge),
+            &Writer::default(),
+        )
+        .unwrap_err();
         assert!(
             matches!(&err, MergeError::Refused(m) if m.contains("nothing to merge")),
             "{err:?}"
@@ -611,14 +634,19 @@ mod tests {
         std::fs::write(feat.join("b.txt"), "b\n").unwrap();
         let mut no_commit = req(&root, &feat, MergeStyle::Merge);
         no_commit.commit_first = None;
-        let err = merge(&repo, &no_commit).unwrap_err();
+        let err = merge(&repo, &no_commit, &Writer::default()).unwrap_err();
         assert!(
             matches!(&err, MergeError::SourceDirty { branch } if branch == "feat"),
             "{err:?}"
         );
 
         std::fs::write(root.join("a.txt"), "dirty\n").unwrap();
-        let err = merge(&repo, &req(&root, &feat, MergeStyle::Merge)).unwrap_err();
+        let err = merge(
+            &repo,
+            &req(&root, &feat, MergeStyle::Merge),
+            &Writer::default(),
+        )
+        .unwrap_err();
         assert!(
             matches!(&err, MergeError::Refused(m) if m.contains("main has uncommitted")),
             "{err:?}"
@@ -688,9 +716,11 @@ mod tests {
     #[test]
     fn mark_merged_finishes_all_but_main() {
         let outcome = MergeOutcome {
+            branch: "feat".into(),
             committed: false,
             merged_head: "abc".into(),
             commits: 1,
+            notes: Vec::new(),
         };
         let mut meta = WorktreeMeta::default();
         assert!(mark_merged(&mut meta, false, "main", &outcome, 7));
@@ -699,6 +729,7 @@ mod tests {
             meta.merged,
             Some(MergeRecord {
                 into: "main".into(),
+                branch: "feat".into(),
                 head: "abc".into(),
                 at: 7,
             })
@@ -746,11 +777,21 @@ mod tests {
             into: "main".into(),
             head: "h".into(),
             at: 1,
+            ..MergeRecord::default()
         });
         let local = cleanable(&wt, &meta, None, Some(false), false)
             .unwrap()
             .unwrap();
-        assert_eq!(local.reason, "merged into main");
+        assert_eq!(
+            local.reason, "merged into main",
+            "old records have no branch"
+        );
+        meta.merged.as_mut().unwrap().branch = "feat".into();
+        assert!(cleanable(&wt, &meta, None, Some(false), false).is_some());
+        // The worktree switched to a new branch at the merged commit.
+        meta.merged.as_mut().unwrap().branch = "other".into();
+        assert_eq!(cleanable(&wt, &meta, None, Some(false), false), None);
+        meta.merged.as_mut().unwrap().branch = "feat".into();
         meta.merged.as_mut().unwrap().head = "older".into();
         assert!(
             cleanable(&wt, &meta, None, Some(false), false)
@@ -776,7 +817,12 @@ mod tests {
     fn clean_removes_worktree_and_squash_merged_branch() {
         let (_tmp, repo, root, feat) = setup();
         std::fs::write(feat.join("b.txt"), "b\n").unwrap();
-        let out = merge(&repo, &req(&root, &feat, MergeStyle::Squash)).unwrap();
+        let out = merge(
+            &repo,
+            &req(&root, &feat, MergeStyle::Squash),
+            &Writer::default(),
+        )
+        .unwrap();
         let listed = repo.list_worktrees().unwrap();
         let wt = listed
             .iter()

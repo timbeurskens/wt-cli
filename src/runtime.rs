@@ -217,6 +217,7 @@ impl Runtime {
             | Effect::LoadDiff { .. }
             | Effect::Merge { .. }
             | Effect::Publish { .. }
+            | Effect::Sync { .. }
             | Effect::CleanMerged(_) => None,
         };
         Ok(msg)

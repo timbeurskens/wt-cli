@@ -159,6 +159,11 @@ pub struct WorktreeMeta {
 pub struct MergeRecord {
     /// Branch the work was merged into.
     pub into: String,
+    /// This worktree's branch that was merged (empty in records written
+    /// before it was kept). Cleanup ignores the record once the worktree
+    /// has another branch checked out.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub branch: String,
     /// Commit of this worktree's branch that was merged. Cleanup deletes the
     /// branch only while it still points here (a squash merge leaves no
     /// ancestry for git to check).
@@ -437,6 +442,7 @@ mod tests {
                 updated_at: Some(2),
                 merged: Some(MergeRecord {
                     into: "main".into(),
+                    branch: "feat".into(),
                     head: "abc".into(),
                     at: 3,
                 }),

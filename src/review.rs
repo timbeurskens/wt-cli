@@ -5,8 +5,9 @@
 
 use std::path::Path;
 
+use crate::compose::Writer;
 use crate::git::{CommitInfo, Repo};
-use crate::github;
+use crate::{github, sync};
 
 /// Longest patch kept for display, in lines.
 pub const MAX_DIFF_LINES: usize = 20_000;
@@ -138,16 +139,31 @@ pub struct PublishOutcome {
     pub pr_url: String,
     /// A new PR was opened (else an open one was reused).
     pub created: bool,
+    /// Things worth knowing that did not stop publishing (e.g. Claude
+    /// could not write the commit message).
+    pub notes: Vec<String>,
 }
 
-/// Commit any uncommitted changes, push the branch (setting its upstream
-/// when it has none) and open a pull request — or reuse the open one.
-pub fn publish(repo: &Repo, req: &PublishRequest) -> Result<PublishOutcome, String> {
-    publish_with(github::GH, repo, req)
+/// Commit any uncommitted changes, push the branch (publishing it when the
+/// remote does not have it yet, force-pushing with a lease after a rebase;
+/// see [`sync::push`]) and open a pull
+/// request — or reuse the open one. `writer` may write the commit message
+/// and the PR.
+pub fn publish(
+    repo: &Repo,
+    req: &PublishRequest,
+    writer: &Writer,
+) -> Result<PublishOutcome, String> {
+    publish_with(github::GH, repo, req, writer)
 }
 
 /// [`publish`] with an explicit `gh` program.
-pub fn publish_with(gh: &str, repo: &Repo, req: &PublishRequest) -> Result<PublishOutcome, String> {
+pub fn publish_with(
+    gh: &str,
+    repo: &Repo,
+    req: &PublishRequest,
+    writer: &Writer,
+) -> Result<PublishOutcome, String> {
     let git = repo.git.at(&req.path);
     let err = |e: crate::Error| e.to_string();
     let status = repo.status(&req.path).map_err(err)?;
@@ -157,42 +173,58 @@ pub fn publish_with(gh: &str, repo: &Repo, req: &PublishRequest) -> Result<Publi
     // Before committing anything: without a remote there is nothing to do.
     let remote = pick_remote(&git.run(["remote"]).map_err(err)?)
         .ok_or("this repository has no remote to push to — merge locally with m instead")?;
+    let mut notes = Vec::new();
     let committed = !status.is_clean();
     if committed {
         git.run(["add", "-A"]).map_err(err)?;
-        git.run(["commit", "--quiet", "-m", &req.title])
+        let message = writer.commit_message(&git, &req.title, &mut notes);
+        git.run(["commit", "--quiet", "-m", &message])
             .map_err(err)?;
     }
-    if status.upstream.is_some() {
-        git.run(["push", "--quiet"]).map_err(err)?;
-    } else {
-        git.run(["push", "--quiet", "--set-upstream", &remote, &req.branch])
-            .map_err(err)?;
+    if sync::push(&git, &remote, &req.branch).map_err(err)? {
+        notes.push(format!(
+            "force-pushed {} with --force-with-lease: its history was rewritten (rebased)",
+            req.branch
+        ));
     }
     let open = github::for_branch_with(gh, &req.path, &req.branch)
         .map_err(|e| format!("pushed, but looking up the PR failed: {e}"))?
         .filter(|pr| pr.state.is_open());
-    let (pr_url, created) = match open {
-        Some(pr) => (pr.url, false),
-        None => (
-            github::create_pr(
-                gh,
-                &req.path,
-                &req.branch,
-                req.base.as_deref(),
-                &req.title,
-                &req.body,
-            )
-            .map_err(|e| format!("pushed, but opening the PR failed: {e}"))?,
-            true,
-        ),
+    let (pr_url, created) = if let Some(pr) = open {
+        (pr.url, false)
+    } else {
+        let base = req.base.as_deref();
+        let diff_base = base.map(|b| remote_ref(&git, &remote, b));
+        let (title, body) = writer.pull_request(
+            &git,
+            diff_base.as_deref(),
+            &req.title,
+            &req.body,
+            &mut notes,
+        );
+        let url = github::create_pr(gh, &req.path, &req.branch, base, &title, &body)
+            .map_err(|e| format!("pushed, but opening the PR failed: {e}"))?;
+        (url, true)
     };
     Ok(PublishOutcome {
         committed,
         remote,
         pr_url,
         created,
+        notes,
     })
+}
+
+/// `<remote>/<branch>` if that remote-tracking branch exists — what the PR
+/// is compared against, unlike a possibly stale local `branch` — else
+/// `branch`.
+fn remote_ref(git: &crate::git::Git, remote: &str, branch: &str) -> String {
+    let tracking = format!("{remote}/{branch}");
+    let refname = format!("refs/remotes/{tracking}");
+    let exists = git
+        .try_run(["show-ref", "--verify", "--quiet", &refname])
+        .is_ok_and(|found| found.is_some());
+    if exists { tracking } else { branch.to_owned() }
 }
 
 /// `origin` if present, else the first remote listed by `git remote`.
@@ -247,6 +279,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::testutil::git;
 
     const PATCH: &str = "diff --git a/a.rs b/a.rs
 index 1..2 100644
@@ -296,31 +329,6 @@ diff --git a/b.rs b/b.rs
         assert_eq!(
             body,
             "Login\n\nPrompt given to Claude Code:\n\n> fix it\n> please\n\nClaude's summary:\n\nDone."
-        );
-    }
-
-    fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "init.defaultBranch=main",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
         );
     }
 
@@ -384,7 +392,7 @@ diff --git a/b.rs b/b.rs
             body: "Body".into(),
         };
 
-        let out = publish_with(&gh, &repo, &req).unwrap();
+        let out = publish_with(&gh, &repo, &req, &Writer::default()).unwrap();
         assert!(out.committed && out.created);
         assert_eq!(out.remote, "origin");
         assert_eq!(out.pr_url, "https://github.com/o/r/pull/77");
@@ -429,7 +437,7 @@ diff --git a/b.rs b/b.rs
         )
         .unwrap();
         std::fs::remove_file(base.join("create-args")).unwrap();
-        let out = publish_with(&gh, &repo, &req).unwrap();
+        let out = publish_with(&gh, &repo, &req, &Writer::default()).unwrap();
         assert!(!out.committed && !out.created);
         assert_eq!(out.pr_url, "https://github.com/o/r/pull/77");
         assert!(!base.join("create-args").exists(), "no second PR");
@@ -452,7 +460,7 @@ diff --git a/b.rs b/b.rs
             title: "t".into(),
             body: String::new(),
         };
-        let err = publish_with("/nonexistent/gh", &repo, &req).unwrap_err();
+        let err = publish_with("/nonexistent/gh", &repo, &req, &Writer::default()).unwrap_err();
         assert!(
             err.contains("no remote") && err.contains("merge locally"),
             "{err}"

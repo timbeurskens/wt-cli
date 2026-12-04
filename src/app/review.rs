@@ -405,6 +405,9 @@ impl App {
         if self.claude_busy(key) {
             return Err(format!("Claude is still working in {name}"));
         }
+        if let Some(why) = self.sync_running(key) {
+            return Err(why);
+        }
         let candidates = merge::targets(self.worktrees.iter().map(|w| &w.info), key);
         let default =
             merge::default_target(&candidates, self.default_base.as_deref()).map(|w| w.key.clone());
@@ -447,7 +450,7 @@ impl App {
     }
 
     /// Claude is starting or running in `key`.
-    fn claude_busy(&self, key: &WorktreeKey) -> bool {
+    pub(super) fn claude_busy(&self, key: &WorktreeKey) -> bool {
         self.claude_starting(key) || self.claude_of(key).is_some_and(ClaudeRun::is_running)
     }
 
@@ -485,7 +488,7 @@ impl App {
         } else if self.claude_busy(&target.key) {
             Some(format!("Claude is working in {}", target.branch))
         } else {
-            None
+            self.sync_running(&target.key)
         };
         if let Some(why) = refusal {
             form.error = Some(why);
@@ -535,9 +538,12 @@ impl App {
                 } else {
                     ""
                 };
-                self.success(format!(
-                    "Merged {name} into {target_branch}: {n} {noun}{committed} — M cleans it up"
-                ));
+                self.success_with_notes(
+                    format!(
+                        "Merged {name} into {target_branch}: {n} {noun}{committed} — M cleans it up"
+                    ),
+                    &outcome.notes,
+                );
                 let snapshots = [key, target]
                     .into_iter()
                     .filter_map(|k| Some((k.clone(), self.worktree(k)?.info.path.clone())))
@@ -585,6 +591,10 @@ impl App {
             ));
             return Vec::new();
         };
+        if let Some(why) = self.sync_running(key) {
+            self.error(why);
+            return Vec::new();
+        }
         let meta = self.meta_of(key);
         let run = self.claude_of(key);
         let subject = merge::subject(&meta, run.map(|r| r.prompt.as_str()), &branch);
@@ -640,7 +650,7 @@ impl App {
                 });
                 effects.extend(self.drop_finished_run(key));
                 let verb = if out.created { "Opened" } else { "Updated" };
-                self.success(format!("{verb} {} for {name}", out.pr_url));
+                self.success_with_notes(format!("{verb} {} for {name}", out.pr_url), &out.notes);
                 effects.extend(self.load_prs(true));
                 effects.extend(self.refresh(false));
                 effects

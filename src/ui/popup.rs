@@ -1,5 +1,5 @@
-//! Modal overlays: help, state picker, metadata form, new-worktree form and
-//! confirmation dialogs. Each is a centered, bordered box drawn over a
+//! Modal overlays: help, state picker, metadata form, new-worktree and
+//! switch-branch forms and confirmation dialogs. Each is a centered, bordered box drawn over a
 //! [`Clear`]ed area.
 
 use ratatui::Frame;
@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{display_path, hint_line, render_input, theme};
 use crate::app::{
     App, BINDINGS, ClaudeField, ClaudeForm, ConfirmKind, Input, MergeForm, MetaField, MetaForm,
-    Mode, NewField, NewForm,
+    Mode, NewField, NewForm, SwitchForm,
 };
 use crate::claude::{ClaudeRun, RunState};
 use crate::meta::WorkState;
@@ -44,6 +44,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) -> Option<Positio
         }
         Mode::EditMeta(form) => render_meta_form(frame, area, form),
         Mode::NewWorktree(form) => render_new_form(frame, area, app, form),
+        Mode::SwitchBranch(form) => render_switch_form(frame, area, app, form),
         Mode::ClaudePrompt(form) => render_claude_form(frame, area, app, form),
         Mode::Confirm { kind, hint } => {
             render_confirm(frame, area, app, kind, hint.as_deref());
@@ -449,18 +450,7 @@ fn render_new_form(frame: &mut Frame, area: Rect, app: &App, form: &NewForm) -> 
         },
     ];
     if focus == NewField::Branch {
-        rows.extend(form.suggestions.iter().enumerate().map(|(i, s)| {
-            let line = Line::from(vec![
-                Span::raw(" ".repeat(usize::from(FORM_LABEL_WIDTH) + 2)),
-                Span::styled("↳ ", theme::dim()),
-                Span::styled(s.clone(), theme::branch()),
-            ]);
-            Row::Text(if form.suggestion == Some(i) {
-                line.style(theme::selected())
-            } else {
-                line
-            })
-        }));
+        rows.extend(suggestion_rows(&form.suggestions, form.suggestion));
     }
     rows.push(Row::Input {
         label: "Base",
@@ -488,6 +478,91 @@ fn render_new_form(frame: &mut Frame, area: Rect, app: &App, form: &NewForm) -> 
     }
     let bottom = form_bottom("create");
     render_form(frame, area, "New worktree", bottom, &rows)
+}
+
+/// Branch suggestions under a form's branch input, `selected` highlighted.
+fn suggestion_rows(suggestions: &[String], selected: Option<usize>) -> Vec<Row<'static>> {
+    suggestions
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let line = Line::from(vec![
+                Span::raw(" ".repeat(usize::from(FORM_LABEL_WIDTH) + 2)),
+                Span::styled("↳ ", theme::dim()),
+                Span::styled(s.clone(), theme::branch()),
+            ]);
+            Row::Text(if selected == Some(i) {
+                line.style(theme::selected())
+            } else {
+                line
+            })
+        })
+        .collect()
+}
+
+fn render_switch_form(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    form: &SwitchForm,
+) -> Option<Position> {
+    let current = match &form.current {
+        Some(b) => Span::styled(b.clone(), theme::branch()),
+        None => Span::styled("detached HEAD", theme::dim()),
+    };
+    let mut rows = vec![
+        Row::Text(Line::default()),
+        Row::Value {
+            label: "Current",
+            value: Line::from(current),
+            focused: false,
+        },
+        Row::Input {
+            label: "Branch",
+            input: &form.branch,
+            focused: true,
+            placeholder: "existing or new branch".to_owned(),
+        },
+    ];
+    rows.extend(suggestion_rows(&form.suggestions, form.suggestion));
+    rows.push(Row::Text(Line::default()));
+    let (preview, style) = if form.choice().is_empty() {
+        (
+            Line::raw("  → type a branch name or pick one with ↓"),
+            theme::dim(),
+        )
+    } else {
+        match app.plan_switch(form) {
+            Ok(plan) if plan.exists => (
+                Line::raw(format!("  → checks out {}", plan.branch)),
+                theme::clean(),
+            ),
+            Ok(plan) => (
+                Line::raw(format!(
+                    "  → checks out the remote branch {0} if there is one, else creates {0}",
+                    plan.branch
+                )),
+                theme::clean(),
+            ),
+            Err(err) => (Line::raw(format!("  ✗ {err}")), theme::error()),
+        }
+    };
+    rows.push(Row::Wrapped(preview, style));
+    if let Some(err) = &form.error {
+        rows.push(Row::Wrapped(
+            Line::raw(format!("  ✗ {err}")),
+            theme::error(),
+        ));
+    }
+    let mut bottom = hint_line(&[("tab", "accept"), ("↵", "switch"), ("esc", "cancel")]);
+    bottom.spans.push(Span::raw(" "));
+    render_form(
+        frame,
+        area,
+        &format!("Switch branch · {}", form.title),
+        bottom,
+        &rows,
+    )
 }
 
 /// Live preview of what submitting the new-worktree form would do.
@@ -670,11 +745,11 @@ fn render_merge_form(frame: &mut Frame, area: Rect, app: &App, form: &MergeForm)
     if form.changes > 0 {
         rows.push(Row::Wrapped(
             Line::raw(format!(
-                "⚠ {} uncommitted change{} in {} will be committed first as \"{}\"",
+                "⚠ {} uncommitted change{} in {} will be committed first {}",
                 form.changes,
                 if form.changes == 1 { "" } else { "s" },
                 form.source_branch,
-                form.subject
+                commit_as(app, &form.subject)
             )),
             theme::warning(),
         ));
@@ -704,6 +779,16 @@ fn render_merge_form(frame: &mut Frame, area: Rect, app: &App, form: &MergeForm)
 }
 
 // ------------------------------------------------------------- confirm ----
+
+/// How uncommitted changes get committed: `as "<fallback>"`, or with a
+/// message Claude writes when commit instructions are configured.
+fn commit_as(app: &App, fallback: &str) -> String {
+    if app.config.commit_instructions.trim().is_empty() {
+        format!("as \"{fallback}\"")
+    } else {
+        "with a message Claude writes in your style".to_owned()
+    }
+}
 
 fn checkbox(checked: bool, label: String, key: &'static str) -> Line<'static> {
     let (mark, style) = if checked {
@@ -830,9 +915,9 @@ fn render_confirm(
             if *changes > 0 {
                 rows.push(Row::Wrapped(
                     Line::raw(format!(
-                        "1. commit {changes} uncommitted change{} as \"{}\"",
+                        "1. commit {changes} uncommitted change{} {}",
                         if *changes == 1 { "" } else { "s" },
-                        req.title
+                        commit_as(app, &req.title)
                     )),
                     Style::new(),
                 ));
@@ -856,10 +941,35 @@ fn render_confirm(
                     .base
                     .as_deref()
                     .map_or_else(String::new, |b| format!(" against {b}"));
-                format!("3. open a PR{base}: \"{}\"", req.title)
+                if app.config.pr_instructions.trim().is_empty() {
+                    format!("3. open a PR{base}: \"{}\"", req.title)
+                } else {
+                    format!("3. open a PR{base}, written by Claude in your style")
+                }
             };
             rows.push(Row::Wrapped(Line::raw(pr), Style::new()));
             "Publish"
+        }
+        ConfirmKind::Rebase { name, onto, .. } => {
+            rows.push(Row::Wrapped(
+                Line::from(vec![
+                    Span::raw("Rebase "),
+                    Span::styled(name.clone(), theme::branch()),
+                    Span::raw(" onto "),
+                    Span::styled(onto.clone(), theme::branch()),
+                    Span::raw("?"),
+                ]),
+                Style::new(),
+            ));
+            rows.push(Row::Text(Line::default()));
+            rows.push(Row::Wrapped(
+                Line::raw(
+                    "A remote base is fetched first. A rebase that conflicts is aborted; \
+                     the branch stays as it was.",
+                ),
+                theme::dim(),
+            ));
+            "Rebase"
         }
         ConfirmKind::CleanMerged { targets, skipped } => {
             let n = targets.len();
@@ -1103,6 +1213,69 @@ mod tests {
         ] {
             assert!(s.contains(needle), "{needle} in\n{s}");
         }
+    }
+
+    #[test]
+    fn switch_form_shows_current_suggestions_and_plan() {
+        let mut form = test_support::switch_form("lo");
+        form.suggestions = vec!["feat/logout".into()];
+        let s = screen(&with_mode(Mode::SwitchBranch(form)), 100, 30);
+        assert!(s.contains("Switch branch · feat/login"), "{s}");
+        assert!(s.contains("Current") && s.contains("feat/login"), "{s}");
+        assert!(s.contains("↳ feat/logout"), "{s}");
+        assert!(
+            s.contains("→ checks out the remote branch lo if there is one"),
+            "{s}"
+        );
+
+        let s = screen(
+            &with_mode(Mode::SwitchBranch(test_support::switch_form("feat/logout"))),
+            100,
+            30,
+        );
+        assert!(s.contains("→ checks out feat/logout"), "{s}");
+        let s = screen(
+            &with_mode(Mode::SwitchBranch(test_support::switch_form("main"))),
+            100,
+            30,
+        );
+        assert!(
+            s.contains("✗ main is checked out in another worktree"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn rebase_dialog_and_claude_written_messages() {
+        let app = with_mode(Mode::Confirm {
+            kind: ConfirmKind::Rebase {
+                key: WorktreeKey::Linked("login".into()),
+                name: "feat/login".into(),
+                path: "/home/u/repo.worktrees/feat-login".into(),
+                onto: "origin/main".into(),
+            },
+            hint: None,
+        });
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("Rebase feat/login onto origin/main?"), "{s}");
+        assert!(s.contains("aborted"), "{s}");
+
+        let mut app = with_mode(find_mode(|m| {
+            matches!(
+                m,
+                Mode::Confirm {
+                    kind: ConfirmKind::Publish { .. },
+                    ..
+                }
+            )
+        }));
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("as \"Implement the OAuth"), "{s}");
+        app.config.commit_instructions = "Conventional commits.".into();
+        app.config.pr_instructions = "Add a Why section.".into();
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("changes with a message Claude"), "{s}");
+        assert!(s.contains("main, written by Claude"), "{s}");
     }
 
     #[test]

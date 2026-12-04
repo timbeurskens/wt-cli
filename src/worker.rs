@@ -12,12 +12,14 @@ use std::sync::mpsc::Sender;
 
 use crate::app::{Effect, Msg};
 use crate::claude::{self, StartRequest};
+use crate::compose::Writer;
 use crate::config::Config;
 use crate::git::{NewWorktree, Repo};
 use crate::merge::{self, CleanTarget, MergeRequest};
 use crate::meta::WorktreeMeta;
 use crate::model::{GitSnapshot, WorktreeKey};
 use crate::review::{self, PublishRequest};
+use crate::sync::{self, SyncOp};
 use crate::{timefmt, workspace};
 
 /// Dispatches background effects onto the rayon pool.
@@ -29,6 +31,8 @@ pub struct Worker {
     claude_command: Arc<[String]>,
     /// Shell command run when a Claude run ends, see [`Config::notify`].
     notify: Option<Arc<str>>,
+    /// Writes commit messages and PRs in the configured style.
+    writer: Arc<Writer>,
     tx: Sender<Msg>,
 }
 
@@ -41,6 +45,7 @@ impl Worker {
             recent_commits: config.recent_commits,
             claude_command: config.claude_argv().into(),
             notify: config.notify().map(Arc::from),
+            writer: Arc::new(Writer::new(config)),
             tx,
         }
     }
@@ -65,6 +70,7 @@ impl Worker {
                 | Effect::LoadDiff { .. }
                 | Effect::Merge { .. }
                 | Effect::Publish { .. }
+                | Effect::Sync { .. }
                 | Effect::CleanMerged(_)
         )
     }
@@ -133,9 +139,16 @@ impl Worker {
                 self.spawn_job(move |repo| load_diff(repo, key, path, base.as_deref()));
             }
             Effect::Merge { key, target, req } => {
-                self.spawn_job(move |repo| merge_into(repo, key, target, &req));
+                let writer = Arc::clone(&self.writer);
+                self.spawn_job(move |repo| merge_into(repo, key, target, &req, &writer));
             }
-            Effect::Publish { key, req } => self.spawn_job(move |repo| publish(repo, key, &req)),
+            Effect::Publish { key, req } => {
+                let writer = Arc::clone(&self.writer);
+                self.spawn_job(move |repo| publish(repo, key, &req, &writer));
+            }
+            Effect::Sync { key, path, op } => {
+                self.spawn_job(move |repo| sync(repo, key, &path, op));
+            }
             Effect::CleanMerged(targets) => {
                 self.spawn_job(move |repo| clean_merged(repo, &targets));
             }
@@ -341,20 +354,35 @@ pub fn load_diff(repo: &Repo, key: WorktreeKey, path: PathBuf, base: Option<&str
 }
 
 /// Merge `key` into `target` → `Msg::Merged`.
-pub fn merge_into(repo: &Repo, key: WorktreeKey, target: WorktreeKey, req: &MergeRequest) -> Msg {
+pub fn merge_into(
+    repo: &Repo,
+    key: WorktreeKey,
+    target: WorktreeKey,
+    req: &MergeRequest,
+    writer: &Writer,
+) -> Msg {
     Msg::Merged {
         key,
         target,
         target_branch: req.target_branch.clone(),
-        result: merge::merge(repo, req).map_err(|e| e.to_string()),
+        result: merge::merge(repo, req, writer).map_err(|e| e.to_string()),
     }
 }
 
 /// Commit, push, open a PR → `Msg::Published`.
-pub fn publish(repo: &Repo, key: WorktreeKey, req: &PublishRequest) -> Msg {
+pub fn publish(repo: &Repo, key: WorktreeKey, req: &PublishRequest, writer: &Writer) -> Msg {
     Msg::Published {
         key,
-        result: review::publish(repo, req),
+        result: review::publish(repo, req, writer),
+    }
+}
+
+/// Pull, rebase or switch branches in `path` → `Msg::Synced`.
+pub fn sync(repo: &Repo, key: WorktreeKey, path: &Path, op: SyncOp) -> Msg {
+    Msg::Synced {
+        key,
+        result: sync::run(repo, path, &op),
+        op,
     }
 }
 
@@ -390,36 +418,11 @@ pub fn set_lock(repo: &Repo, path: &Path, lock: Option<&str>) -> Msg {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
     use std::sync::mpsc;
     use std::time::Duration;
 
     use super::*;
-
-    fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "init.defaultBranch=main",
-            ])
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    use crate::testutil::git;
 
     /// A repo with one commit; returns (tempdir guard, canonical repo root).
     fn repo() -> (tempfile::TempDir, PathBuf, Repo) {

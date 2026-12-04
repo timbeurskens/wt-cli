@@ -13,6 +13,7 @@ use crate::merge::{CleanTarget, MergeOutcome, MergeRequest};
 use crate::meta::{MetaFile, WorktreeMeta};
 use crate::model::{GitSnapshot, WorktreeKey};
 use crate::review::{PublishOutcome, PublishRequest, ReviewDiff};
+use crate::sync::SyncOp;
 
 /// Work for the runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +105,13 @@ pub enum Effect {
         key: WorktreeKey,
         req: PublishRequest,
     },
+    /// Pull, rebase or switch branches in the worktree at `path` →
+    /// [`Msg::Synced`].
+    Sync {
+        key: WorktreeKey,
+        path: PathBuf,
+        op: SyncOp,
+    },
     /// Remove merged worktrees with their branches, one after the other →
     /// [`Msg::Cleaned`].
     CleanMerged(Vec<CleanTarget>),
@@ -182,6 +190,12 @@ pub enum Msg {
     Published {
         key: WorktreeKey,
         result: Result<PublishOutcome, String>,
+    },
+    /// Outcome of [`Effect::Sync`]: on success a summary of what happened.
+    Synced {
+        key: WorktreeKey,
+        op: SyncOp,
+        result: Result<String, String>,
     },
     /// Outcome of [`Effect::CleanMerged`]: removed keys and `(name, error)`
     /// of the ones that failed.

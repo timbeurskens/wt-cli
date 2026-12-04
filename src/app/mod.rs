@@ -10,6 +10,7 @@ pub mod action;
 pub mod form;
 pub mod keymap;
 pub mod review;
+mod sync;
 
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
@@ -19,7 +20,9 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 pub use action::{Effect, Msg};
-pub use form::{ClaudeField, ClaudeForm, Input, MetaField, MetaForm, NewField, NewForm};
+pub use form::{
+    ClaudeField, ClaudeForm, Input, MetaField, MetaForm, NewField, NewForm, SwitchForm,
+};
 pub use keymap::{Action, BINDINGS, Binding};
 pub use review::{GithubState, MergeForm, MergeTarget, REVIEW_PAGE, ReviewView};
 
@@ -139,6 +142,13 @@ pub enum ConfirmKind {
         changes: usize,
         existing: Option<u64>,
     },
+    /// Rebase a worktree's branch onto `onto` (the base branch).
+    Rebase {
+        key: WorktreeKey,
+        name: String,
+        path: PathBuf,
+        onto: String,
+    },
     /// Remove merged worktrees (and branches); `skipped` lists merged ones
     /// kept back, with the reason.
     CleanMerged {
@@ -173,6 +183,8 @@ pub enum Mode {
     Review(ReviewView),
     /// Choose a target worktree and merge style.
     MergeInto(MergeForm),
+    /// Pick or type the branch to check out in one worktree.
+    SwitchBranch(SwitchForm),
     /// `hint` is an inline message (e.g. "worktree is dirty — press f").
     Confirm {
         kind: ConfirmKind,
@@ -251,6 +263,9 @@ pub struct App {
     pub github: GithubState,
     /// See [`AppInit::has_remote`].
     pub has_remote: bool,
+    /// Worktrees with a pull, rebase or branch switch in flight, with its
+    /// label; nothing else may change their checkout meanwhile.
+    syncing: HashMap<WorktreeKey, &'static str>,
     /// The modal / operation in progress was started from the review queue
     /// at this worktree; the queue re-opens once it is over (see
     /// [`App::return_to_review`]).
@@ -291,6 +306,7 @@ impl App {
             claude_starting: HashSet::new(),
             github: GithubState::default(),
             has_remote: init.has_remote,
+            syncing: HashMap::new(),
             review_origin: None,
         }
     }
@@ -332,6 +348,7 @@ impl App {
             Mode::ClaudePrompt(form) => self.key_claude_form(key, form),
             Mode::Review(view) => self.key_review(key, view),
             Mode::MergeInto(form) => self.key_merge_form(key, form),
+            Mode::SwitchBranch(form) => self.key_switch_form(key, form),
             Mode::Confirm { kind, hint } => self.key_confirm(key, kind, hint),
         };
         effects.extend(self.return_to_review());
@@ -363,6 +380,11 @@ impl App {
                     paste_into(&mut form.prompt, text);
                     form.error = None;
                 }
+            }
+            Mode::SwitchBranch(form) => {
+                paste_into(&mut form.branch, text);
+                form.error = None;
+                self.update_switch_suggestions(form);
             }
             Mode::Normal
             | Mode::Help { .. }
@@ -462,6 +484,7 @@ impl App {
                 result,
             } => self.apply_merged(&key, &target, &target_branch, result),
             Msg::Published { key, result } => self.apply_published(&key, result),
+            Msg::Synced { key, op, result } => self.apply_synced(&key, &op, result),
             Msg::Cleaned { removed, failed } => self.apply_cleaned(&removed, &failed),
             Msg::Tick { now } => self.apply_tick(now),
             Msg::FocusGained => {
@@ -691,6 +714,16 @@ impl App {
         self.toast(ToastLevel::Error, text);
     }
 
+    /// Success toast, or an info toast with `notes` appended when there
+    /// are any (something fell back but the operation succeeded).
+    fn success_with_notes(&mut self, text: String, notes: &[String]) {
+        if notes.is_empty() {
+            self.success(text);
+        } else {
+            self.info(format!("{text} — {}", notes.join("; ")));
+        }
+    }
+
     // ------------------------------------------------------- normal mode
 
     fn perform(&mut self, action: Action) -> Vec<Effect> {
@@ -756,6 +789,9 @@ impl App {
             Action::CopyPath => return self.copy_path(),
             Action::OpenLink => return self.open_link(),
             Action::Prune => self.open_prune(),
+            Action::SwitchBranch => self.open_switch(),
+            Action::Pull => return self.pull_selected(),
+            Action::Rebase => self.open_rebase(),
             Action::RunClaude => self.open_claude_form(),
             Action::OpenClaude => return self.open_claude(),
             Action::StopClaude => return self.stop_claude(),
@@ -883,6 +919,10 @@ impl App {
         };
         if wt.info.is_main {
             self.error("The main worktree cannot be removed");
+            return;
+        }
+        if let Some(why) = self.sync_running(key) {
+            self.error(why);
             return;
         }
         let kind = ConfirmKind::Remove {
@@ -1035,6 +1075,10 @@ impl App {
             return None;
         }
         if self.refuse_while_starting(&key, &name) {
+            return None;
+        }
+        if let Some(why) = self.sync_running(&key) {
+            self.error(why);
             return None;
         }
         let run = self.claude_of(&key);
@@ -1379,15 +1423,21 @@ impl App {
         }
     }
 
-    /// Recompute `form.suggestions` from `self.branches` (best first, ties
-    /// keep recency order), excluding branches checked out in a worktree.
+    /// Recompute `form.suggestions`, see [`App::branch_suggestions`].
     fn update_suggestions(&self, form: &mut NewForm) {
+        form.suggestions = self.branch_suggestions(form.branch.value(), NewForm::MAX_SUGGESTIONS);
+        form.suggestion = None;
+    }
+
+    /// Up to `limit` of `self.branches` fuzzy-matching `query` (best first,
+    /// ties keep recency order), excluding branches checked out in a
+    /// worktree.
+    fn branch_suggestions(&self, query: &str, limit: usize) -> Vec<String> {
         let checked_out: HashSet<&str> = self
             .worktrees
             .iter()
             .filter_map(|w| w.info.branch.as_deref())
             .collect();
-        let query = form.branch.value();
         let mut scored: Vec<(u32, &String)> = self
             .branches
             .iter()
@@ -1395,18 +1445,19 @@ impl App {
             .filter_map(|b| fuzzy::score(query, b).map(|s| (s, b)))
             .collect();
         scored.sort_by_key(|&(score, _)| Reverse(score));
-        form.suggestions = scored
+        scored
             .into_iter()
-            .take(NewForm::MAX_SUGGESTIONS)
+            .take(limit)
             .map(|(_, b)| b.clone())
-            .collect();
-        form.suggestion = None;
+            .collect()
     }
 
     fn refresh_open_suggestions(&mut self) {
         let mut mode = std::mem::take(&mut self.mode);
-        if let Mode::NewWorktree(form) = &mut mode {
-            self.update_suggestions(form);
+        match &mut mode {
+            Mode::NewWorktree(form) => self.update_suggestions(form),
+            Mode::SwitchBranch(form) => self.update_switch_suggestions(form),
+            _ => {}
         }
         self.mode = mode;
     }
@@ -1453,6 +1504,12 @@ impl App {
                     self.busy = Some(format!("Publishing {name}…"));
                     return vec![Effect::Publish { key, req }];
                 }
+                ConfirmKind::Rebase {
+                    key,
+                    name,
+                    path,
+                    onto,
+                } => return self.confirm_rebase(key, &name, path, onto),
                 ConfirmKind::CleanMerged { targets, .. } => return self.confirm_clean(targets),
             },
             KeyCode::Char('f') => {
@@ -1738,6 +1795,7 @@ mod tests {
     use super::*;
     use crate::config::DEFAULT_WORKTREE_PATH;
     use crate::git::{CommitInfo, StatusSummary};
+    use crate::sync::SyncOp;
     use std::path::Path;
 
     const ROOT: &str = "/work/repo";
@@ -3854,9 +3912,11 @@ mod tests {
             target: WorktreeKey::Main,
             target_branch: "main".into(),
             result: Ok(crate::merge::MergeOutcome {
+                branch: "a".into(),
                 committed: true,
                 merged_head: "a".repeat(40),
                 commits: 2,
+                notes: Vec::new(),
             }),
         });
         assert!(app.busy.is_none());
@@ -3956,6 +4016,7 @@ mod tests {
                 remote: "origin".into(),
                 pr_url: "https://github.com/o/r/pull/9".into(),
                 created: true,
+                notes: Vec::new(),
             }),
         });
         let meta = app.meta_of(&lkey("a"));
@@ -4062,6 +4123,7 @@ mod tests {
             into: "main".into(),
             head: head.into(),
             at: 1,
+            ..crate::meta::MergeRecord::default()
         };
         set_meta(&mut app, &lkey("a"), |m| {
             m.merged = Some(record(&"a".repeat(40)));
@@ -4100,5 +4162,322 @@ mod tests {
         assert_empty(&ch(&mut app, 'M'));
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(toast_level(&app), Some(ToastLevel::Info));
+    }
+
+    // ------------------------------------------------------- git actions
+
+    /// `feat` (selected) next to the main worktree, with branches to switch to.
+    fn git_app() -> App {
+        let mut app = app_with(&["feat"]);
+        app.handle_msg(Msg::Branches(Ok(vec![
+            "feat".into(),
+            "topic".into(),
+            "main".into(),
+            "fix".into(),
+        ])));
+        select(&mut app, "feat");
+        app
+    }
+
+    fn switch_form(app: &App) -> &SwitchForm {
+        match &app.mode {
+            Mode::SwitchBranch(f) => f,
+            other => panic!("not switching: {other:?}"),
+        }
+    }
+
+    fn set_switch_input(app: &mut App, text: &str) {
+        let Mode::SwitchBranch(form) = &mut app.mode else {
+            panic!("not switching");
+        };
+        form.branch = Input::from(text);
+        form.suggestion = None;
+    }
+
+    fn feat_status(app: &mut App, status: StatusSummary) {
+        give_snapshot(
+            app,
+            &linked("feat"),
+            GitSnapshot {
+                status,
+                ..GitSnapshot::default()
+            },
+        );
+    }
+
+    #[test]
+    fn switch_form_suggests_and_switches_to_a_branch() {
+        let mut app = git_app();
+        ch(&mut app, 'b');
+        let form = switch_form(&app);
+        assert_eq!(
+            form.suggestions,
+            ["topic", "fix"],
+            "checked-out branches excluded"
+        );
+        assert_eq!(form.current.as_deref(), Some("feat"));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(switch_form(&app).choice(), "fix");
+
+        let fx = press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            fx,
+            [Effect::Sync {
+                key: lkey("feat"),
+                path: lpath("feat"),
+                op: SyncOp::Switch {
+                    branch: "fix".into()
+                },
+            }]
+        );
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.busy.as_deref(), Some("Switching feat to fix…"));
+
+        let fx = app.handle_msg(Msg::Synced {
+            key: lkey("feat"),
+            op: SyncOp::Switch {
+                branch: "fix".into(),
+            },
+            result: Ok("switched to fix".into()),
+        });
+        assert!(app.busy.is_none());
+        assert_eq!(toast_text(&app), "feat: switched to fix");
+        assert_eq!(toast_level(&app), Some(ToastLevel::Success));
+        assert_eq!(fx, [Effect::ListWorktrees, Effect::LoadBranches]);
+    }
+
+    #[test]
+    fn switch_form_tab_accepts_and_typing_filters() {
+        let mut app = git_app();
+        ch(&mut app, 'b');
+        type_str(&mut app, "to");
+        assert_eq!(switch_form(&app).suggestions, ["topic"]);
+        app.handle_key(ctrl('n'));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(switch_form(&app).branch.value(), "topic");
+        assert_eq!(switch_form(&app).suggestion, None);
+        app.handle_paste("x");
+        assert_eq!(switch_form(&app).branch.value(), "topicx");
+        assert_empty(&switch_form(&app).suggestions);
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn switch_form_validates_and_creates_new_branches() {
+        let mut app = git_app();
+        ch(&mut app, 'b');
+        assert_empty(&press(&mut app, KeyCode::Enter));
+        assert_eq!(
+            switch_form(&app).error.as_deref(),
+            Some("type or pick a branch")
+        );
+        type_str(&mut app, "main");
+        assert!(switch_form(&app).error.is_none(), "typing clears the error");
+        press(&mut app, KeyCode::Enter);
+        let err = switch_form(&app).error.clone().unwrap_or_default();
+        assert!(err.contains("checked out in another worktree"), "{err}");
+
+        set_switch_input(&mut app, "feat");
+        assert_eq!(
+            app.plan_switch(switch_form(&app)).unwrap_err(),
+            "feat is already checked out here"
+        );
+        set_switch_input(&mut app, "bad name");
+        assert!(app.plan_switch(switch_form(&app)).is_err());
+
+        set_switch_input(&mut app, "new/thing");
+        let plan = app.plan_switch(switch_form(&app)).unwrap();
+        assert_eq!((plan.branch.as_str(), plan.exists), ("new/thing", false));
+        let fx = press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&fx[..], [Effect::Sync { op: SyncOp::Switch { branch }, .. }] if branch == "new/thing")
+        );
+    }
+
+    #[test]
+    fn pull_needs_a_branch_with_an_upstream() {
+        let mut app = git_app();
+        feat_status(&mut app, StatusSummary::default());
+        assert_empty(&ch(&mut app, 'U'));
+        assert!(
+            toast_text(&app).contains("no upstream"),
+            "{}",
+            toast_text(&app)
+        );
+
+        feat_status(
+            &mut app,
+            StatusSummary {
+                upstream: Some("origin/feat".into()),
+                ..StatusSummary::default()
+            },
+        );
+        let fx = ch(&mut app, 'U');
+        assert_eq!(
+            fx,
+            [Effect::Sync {
+                key: lkey("feat"),
+                path: lpath("feat"),
+                op: SyncOp::Pull,
+            }]
+        );
+        assert_eq!(app.busy.as_deref(), Some("Pulling feat…"));
+        app.handle_msg(Msg::Synced {
+            key: lkey("feat"),
+            op: SyncOp::Pull,
+            result: Err("boom".into()),
+        });
+        assert_eq!(toast_text(&app), "pull in feat failed: boom");
+        assert_eq!(toast_level(&app), Some(ToastLevel::Error));
+    }
+
+    #[test]
+    fn rebase_confirms_onto_the_base_and_refuses_dirty_or_base_worktrees() {
+        let mut app = git_app();
+        ch(&mut app, 'B');
+        let Mode::Confirm {
+            kind: ConfirmKind::Rebase { onto, .. },
+            ..
+        } = &app.mode
+        else {
+            panic!("{:?}", app.mode);
+        };
+        assert_eq!(onto, "main");
+        let fx = ch(&mut app, 'y');
+        assert_eq!(
+            fx,
+            [Effect::Sync {
+                key: lkey("feat"),
+                path: lpath("feat"),
+                op: SyncOp::Rebase {
+                    onto: "main".into()
+                },
+            }]
+        );
+        assert_eq!(app.busy.as_deref(), Some("Rebasing feat onto main…"));
+        app.busy = None;
+
+        feat_status(
+            &mut app,
+            StatusSummary {
+                modified: 1,
+                ..StatusSummary::default()
+            },
+        );
+        ch(&mut app, 'B');
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(toast_text(&app).contains("uncommitted changes"));
+
+        select(&mut app, "main");
+        ch(&mut app, 'B');
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(toast_text(&app).contains("is the base branch"));
+    }
+
+    #[test]
+    fn git_actions_wait_for_claude() {
+        let mut app = git_app();
+        give_claude(&mut app, &lkey("feat"), Some(crun(RunState::Running)));
+        for key in ['b', 'U', 'B'] {
+            app.toast = None;
+            assert_empty(&ch(&mut app, key));
+            assert!(matches!(app.mode, Mode::Normal));
+            assert!(toast_text(&app).contains("Claude is working"), "{key}");
+        }
+    }
+
+    #[test]
+    fn nothing_else_touches_a_worktree_while_git_runs_there() {
+        let mut app = git_app();
+        feat_status(
+            &mut app,
+            StatusSummary {
+                upstream: Some("origin/feat".into()),
+                ..StatusSummary::default()
+            },
+        );
+        assert_eq!(ch(&mut app, 'U').len(), 1, "the pull starts");
+        // Another git action waits for any mutation in flight.
+        assert_empty(&ch(&mut app, 'B'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(toast_text(&app), "Wait for “Pulling feat” to finish");
+        // Claude, merging, removing and publishing wait for this worktree.
+        for key in ['c', 'm', 'd'] {
+            app.toast = None;
+            ch(&mut app, key);
+            assert!(matches!(app.mode, Mode::Normal), "{key}: {:?}", app.mode);
+            assert_eq!(
+                toast_text(&app),
+                "Wait for the pull in feat to finish",
+                "{key}"
+            );
+        }
+        assert_eq!(
+            app.sync_running(&lkey("feat")).as_deref(),
+            Some("Wait for the pull in feat to finish")
+        );
+        assert_eq!(app.sync_running(&WorktreeKey::Main), None);
+
+        app.handle_msg(Msg::Synced {
+            key: lkey("feat"),
+            op: SyncOp::Pull,
+            result: Ok("already up to date".into()),
+        });
+        assert_eq!(app.sync_running(&lkey("feat")), None);
+        ch(&mut app, 'c');
+        assert!(matches!(app.mode, Mode::ClaudePrompt(_)));
+    }
+
+    #[test]
+    fn switching_branches_drops_the_merge_record() {
+        let mut app = git_app();
+        set_meta(&mut app, &lkey("feat"), |m| {
+            m.merged = Some(crate::meta::MergeRecord {
+                into: "main".into(),
+                branch: "feat".into(),
+                head: "a".repeat(40),
+                at: 1,
+            });
+        });
+        let op = SyncOp::Switch {
+            branch: "next".into(),
+        };
+        let fx = app.handle_msg(Msg::Synced {
+            key: lkey("feat"),
+            op: op.clone(),
+            result: Ok("created branch next".into()),
+        });
+        assert!(app.meta_of(&lkey("feat")).merged.is_none());
+        assert!(fx.iter().any(|e| matches!(e, Effect::SaveMeta(_))));
+
+        // A failed switch changes nothing.
+        set_meta(&mut app, &lkey("feat"), |m| {
+            m.merged = Some(crate::meta::MergeRecord::default());
+        });
+        app.handle_msg(Msg::Synced {
+            key: lkey("feat"),
+            op,
+            result: Err("boom".into()),
+        });
+        assert!(app.meta_of(&lkey("feat")).merged.is_some());
+    }
+
+    #[test]
+    fn notes_from_publishing_are_shown() {
+        let mut app = app_with(&["a"]);
+        app.handle_msg(Msg::Published {
+            key: lkey("a"),
+            result: Ok(crate::review::PublishOutcome {
+                committed: true,
+                remote: "origin".into(),
+                pr_url: "https://github.com/o/r/pull/9".into(),
+                created: true,
+                notes: vec!["Claude could not write the commit message (x)".into()],
+            }),
+        });
+        assert_eq!(toast_level(&app), Some(ToastLevel::Info));
+        assert!(toast_text(&app).ends_with("— Claude could not write the commit message (x)"));
     }
 }

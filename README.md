@@ -28,6 +28,9 @@ key hints at the bottom.
 - **Fuzzy filter** (`/`) over name, branch, purpose, tags, state and path.
 - **Create** worktrees with branch suggestions; paths follow a configurable
   template. **Remove** (optionally with the branch), **lock**, **prune**.
+- **Git without leaving the list**: switch (or create) the branch of a
+  worktree (`b`), pull (`U`) and rebase onto the base branch (`B`). A
+  pull or rebase that conflicts is aborted, so nothing is left half-done.
 - **Jump**: press Enter and your shell `cd`s into the worktree (with the
   shell integration). Open an editor or a shell in a worktree, copy its path
   (OSC 52, works over SSH), open its link in the browser.
@@ -45,6 +48,9 @@ key hints at the bottom.
 - **Pull requests and CI** via the GitHub CLI: PR number, state, review
   decision and check status per worktree, a suggested workflow state (`a`),
   and one-key cleanup of merged worktrees (`M`, `wt clean`).
+- **Commit messages and PRs in your style**: give Claude style
+  instructions (`commit_instructions`, `pr_instructions`) and it writes the
+  commit messages and pull requests `wt` creates.
 - **Scriptable CLI** for everything (`wt list --json`, `wt new`, `wt set`, …).
 
 ## Install
@@ -98,6 +104,10 @@ Run `wt` anywhere inside a repository. Press `?` for this table in-app.
 | `y` | Copy path to clipboard |
 | `u` | Open link |
 | `P` | Prune stale worktrees and orphaned metadata |
+| **Git** | |
+| `b` | Switch to another branch (or create one) |
+| `U` | Pull from the upstream branch |
+| `B` | Rebase onto the base branch (`default_base`) |
 | **Organize** | |
 | `e` | Edit purpose, state, tags, link |
 | `N` | Edit notes in your editor |
@@ -128,7 +138,12 @@ submits, `Esc` cancels; on the edit form's state field `←` / `→` (or `Space`
 change the state. In the new-worktree form, `Ctrl-n` / `Ctrl-p` pick from
 matching existing branches and `Tab` accepts a suggestion. In the state
 picker, `j` / `k` move, `Enter` applies and `1`–`6` pick a state directly.
-In the remove dialog, `f` toggles force, `b` also deletes the branch, and
+In the switch-branch form, typing filters existing branches, `Ctrl-n` /
+`Ctrl-p` (or `↓` / `↑`) highlight one, `Tab` copies it into the input and
+`Enter` checks out the highlighted branch — else the typed one: a local
+branch, else a new branch tracking the remote branch of that name, else a
+new branch at `HEAD`. Branches checked out in another worktree cannot be
+chosen. In the remove dialog, `f` toggles force, `b` also deletes the branch, and
 `y` / `Enter` confirm. In the Claude prompt, `Enter` runs and `Esc`
 cancels; after an earlier run, `Tab` moves to the session choice, where
 `←` / `→` (or `Space`) switch between a new session and continuing the
@@ -192,6 +207,8 @@ wt config --default > "$(wt config --path)"
 | `github_refresh_secs` | `120` | Seconds between PR/CI refreshes through `gh`; `0` disables. Off automatically without `gh`, a remote or a login. |
 | `merge_style` | `"merge"` | Local merges (`m`, `wt merge`, review accept without a remote): `"merge"` (always a merge commit), `"ff"` (fast-forward only) or `"squash"`. |
 | `notify_command` | `""` | Shell command run when a headless Claude run ends — even after `wt` has exited. `$WT_WORKTREE` and `$WT_EXIT_CODE` are set. |
+| `commit_instructions` | `""` | Style instructions for the commit messages `wt` writes (review accept, merging uncommitted changes). When set, Claude (`claude_command`) writes each message from the staged diff, with these instructions in its system prompt. Empty: the worktree's purpose. See [Messages in your style](#messages-in-your-style). |
+| `pr_instructions` | `""` | Style instructions for the pull requests `wt` opens. When set, Claude writes the title and description from the branch's commits and diff. Empty: the purpose as title, the Claude prompt and summary as description. |
 
 Unknown keys are rejected so typos surface immediately.
 
@@ -240,7 +257,13 @@ together. For each entry:
 
 - `a` **accept**. With a remote: commit any uncommitted changes, push the
   branch and open a pull request (or reuse the open one); the PR link is
-  stored and the worktree moves to `review`. Without a remote: merge it
+  stored and the worktree moves to `review`. The branch is pushed with
+  `git push --set-upstream <remote> <branch>`, so one the remote does not
+  have yet is published — including one that merely tracks the branch it
+  was started from, such as `origin/main`. A branch that tracks a branch of
+  the same name on another remote (a fork) is pushed there. After a rebase
+  the push is retried with `--force-with-lease --force-if-includes`, which
+  still refuses to drop commits someone else pushed; the toast says so. Without a remote: merge it
   locally (below). Both ask for confirmation first.
 - `c` **follow up**: a new prompt that continues the run's session.
 - `x` **dismiss**: drop the run record (nothing in the worktree changes).
@@ -275,6 +298,40 @@ PR merged, or merged with `wt merge` — and force-deletes their branches
 at the commit that was merged and the worktree has no uncommitted or
 untracked files; everything else is listed as kept, with the reason.
 
+**Pull and rebase.** `U` runs `git pull` in the selected worktree
+(honouring your `pull.rebase` setting); `B` rebases its branch onto the
+base branch, fetching it first when it is a remote branch such as
+`origin/main`. Both refuse to start while a merge or rebase is in progress
+or files are conflicted, the rebase also with uncommitted changes. If
+either stops on conflicts it is aborted and the conflicting files are
+reported, so the worktree is exactly as it was. While a pull, rebase or branch
+switch runs, no other git action starts, and Claude, merges, publishing and
+removal wait for that worktree.
+
+### Messages in your style
+
+With `commit_instructions` or `pr_instructions` set, the commit messages
+and pull requests `wt` creates are written by Claude: `wt` runs
+`claude_command` with `-p --output-format text --tools "" --strict-mcp-config
+--no-session-persistence --system-prompt <prompt>`, where the system prompt
+asks for a commit message (or a PR title and Markdown description) and ends
+with your instructions. Claude only writes text here — no tools, no MCP
+servers — and is stopped after two minutes. The diff (staged changes, or the
+branch's commits and diff against the remote base branch) and `wt`'s own
+text (purpose, Claude prompt and summary) go in on stdin. For example:
+
+```toml
+commit_instructions = "Conventional commits (feat:, fix:, …), imperative mood, subject under 60 characters, a body explaining why."
+pr_instructions = """
+Title in sentence case. Description with ## Summary, ## Why and ## Testing sections.
+"""
+```
+
+If Claude cannot be run, times out or replies with nothing, `wt` uses its own text
+and says so in the toast (or as a note from `wt merge`). An explicit
+`wt merge -m` message is always used as given. The publish and merge
+dialogs say when Claude will write the message.
+
 **Notifications.** Set `notify_command` to hear about finished runs even
 after quitting `wt`, e.g. on macOS
 `osascript -e 'display notification "Claude finished" with title "wt"'` or
@@ -306,6 +363,8 @@ rename). `wt prune` drops entries for worktrees that no longer exist.
  app/*                      pure state machine: keys/messages -> state + effects
  workspace.rs               blocking façade combining repo + config + metadata
  claude.rs                  detached headless Claude Code runs per worktree
+ compose.rs                 commit messages / PRs written by Claude in your style
+ sync.rs                    push, pull, rebase and branch switches per worktree
  git/*, meta/*, config.rs   git plumbing, metadata store, configuration
  model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs   leaf utilities
 ```
@@ -328,7 +387,8 @@ rename). `wt prune` drops entries for worktrees that no longer exist.
 - **Crates over custom code**: ratatui + crossterm (terminal), tui-input
   (text fields), nucleo-matcher (fuzzy matching), jiff (time), clap +
   clap_complete (CLI), serde/toml/serde_json, tempfile (atomic writes),
-  open (URLs), directories, shell-words / shellexpand / path-clean.
+  open (URLs), directories, shell-words / shellexpand / path-clean,
+  wait-timeout (bounded Claude calls).
 
 ## Development
 

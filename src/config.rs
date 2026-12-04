@@ -88,6 +88,19 @@ const FIELD_DOCS: &[(&str, &str)] = &[
          claude's exit status. macOS example:\n\
          osascript -e 'display notification \"Claude finished\" with title \"wt\"'",
     ),
+    (
+        "commit_instructions",
+        "Style instructions for the commit messages wt writes (accepting a review,\n\
+         merging uncommitted changes). When set, Claude (claude_command) writes each\n\
+         message from the diff with these instructions as its system prompt.\n\
+         Empty = the worktree's purpose. Example: \"Conventional commits, imperative mood.\"",
+    ),
+    (
+        "pr_instructions",
+        "Style instructions for the pull requests wt opens (accepting a review). When\n\
+         set, Claude writes the title and description from the branch's commits and\n\
+         diff. Empty = the purpose as title, the Claude prompt and summary as description.",
+    ),
 ];
 
 /// Default [`Config::claude_command`]: auto mode, which approves or refuses
@@ -135,6 +148,12 @@ pub struct Config {
     /// Shell command run when a headless Claude run ends (blank: none); see
     /// [`crate::claude::NOTIFY_ENV`].
     pub notify_command: String,
+    /// Style instructions for commit messages written by Claude (blank:
+    /// none, `wt` writes them); see [`crate::compose`].
+    pub commit_instructions: String,
+    /// Style instructions for pull requests written by Claude (blank:
+    /// none); see [`crate::compose`].
+    pub pr_instructions: String,
 }
 
 impl Default for Config {
@@ -152,6 +171,8 @@ impl Default for Config {
             github_refresh_secs: 120,
             merge_style: crate::merge::MergeStyle::Merge,
             notify_command: String::new(),
+            commit_instructions: String::new(),
+            pr_instructions: String::new(),
         }
     }
 }

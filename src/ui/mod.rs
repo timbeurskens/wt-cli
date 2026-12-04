@@ -293,6 +293,12 @@ fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
             ("r", "reload"),
             ("esc", "close"),
         ],
+        Mode::SwitchBranch(_) => &[
+            ("^n/^p", "pick"),
+            ("tab", "accept"),
+            ("↵", "switch"),
+            ("esc", "cancel"),
+        ],
         Mode::MergeInto(_) => &[
             ("j/k", "target"),
             ("s", "style"),
@@ -500,7 +506,7 @@ pub(crate) mod test_support {
     use super::{UiState, draw};
     use crate::app::{
         App, AppInit, ClaudeField, ClaudeForm, ConfirmKind, Input, MergeForm, MergeTarget,
-        MetaField, MetaForm, Mode, NewField, NewForm, ReviewView, SortKey,
+        MetaField, MetaForm, Mode, NewField, NewForm, ReviewView, SortKey, SwitchForm,
     };
     use crate::claude::{ClaudeRun, RunState};
     use crate::config::{Config, PathContext};
@@ -857,6 +863,26 @@ pub(crate) mod test_support {
                 },
                 hint: None,
             },
+            Mode::SwitchBranch(switch_form("")),
+            Mode::SwitchBranch(SwitchForm {
+                suggestions: vec!["feat/logout".into(), "old/thing".into()],
+                suggestion: Some(1),
+                error: Some("type or pick a branch".into()),
+                ..switch_form("feat/lo")
+            }),
+            Mode::SwitchBranch(SwitchForm {
+                current: None,
+                ..switch_form("main")
+            }),
+            Mode::Confirm {
+                kind: ConfirmKind::Rebase {
+                    key: WorktreeKey::Linked("login".into()),
+                    name: "feat/login".into(),
+                    path: PathBuf::from("/home/u/repo.worktrees/feat-login"),
+                    onto: "origin/main".into(),
+                },
+                hint: None,
+            },
             Mode::Confirm {
                 kind: ConfirmKind::CleanMerged {
                     targets: vec![CleanTarget {
@@ -874,6 +900,19 @@ pub(crate) mod test_support {
                 hint: None,
             },
         ]
+    }
+
+    /// Switch form for the `feat/login` worktree with `typed` in its input.
+    pub fn switch_form(typed: &str) -> SwitchForm {
+        SwitchForm {
+            branch: Input::from(typed),
+            ..SwitchForm::new(
+                WorktreeKey::Linked("login".into()),
+                "feat/login".into(),
+                PathBuf::from("/home/u/repo.worktrees/feat-login"),
+                Some("feat/login".into()),
+            )
+        }
     }
 
     pub fn review_diff() -> ReviewDiff {
