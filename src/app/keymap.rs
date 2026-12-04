@@ -35,6 +35,12 @@ pub enum Action {
     CopyPath,
     OpenLink,
     Prune,
+    /// Switch the branch checked out in the selected worktree.
+    SwitchBranch,
+    /// `git pull` in the selected worktree.
+    Pull,
+    /// Rebase the selected worktree's branch onto the base branch.
+    Rebase,
     /// Run a Claude Code prompt headlessly in the selected worktree.
     RunClaude,
     /// Open Claude Code interactively, resuming the last run's session.
@@ -58,8 +64,8 @@ pub struct Binding {
     pub keys: &'static str,
     pub action: Action,
     pub description: &'static str,
-    /// Help section heading: "Navigate", "Worktree", "Organize", "Claude",
-    /// "Review", "View", "General".
+    /// Help section heading: "Navigate", "Worktree", "Git", "Organize",
+    /// "Claude", "Review", "View", "General".
     pub group: &'static str,
 }
 
@@ -79,6 +85,7 @@ const fn bind(
 
 const NAV: &str = "Navigate";
 const WT: &str = "Worktree";
+const GIT: &str = "Git";
 const ORG: &str = "Organize";
 const CLAUDE: &str = "Claude";
 const REVIEW: &str = "Review";
@@ -99,6 +106,7 @@ const GEN: &str = "General";
 /// | `p` | `TogglePin`, `l` `ToggleLock` |
 /// | `d`/`Delete` | `Remove`, `P` `Prune` |
 /// | `o` | `OpenEditor`, `t` `OpenShell`, `y` `CopyPath`, `u` `OpenLink` |
+/// | `b` | `SwitchBranch`, `U` `Pull`, `B` `Rebase` |
 /// | `c` | `RunClaude`, `C` `OpenClaude`, `x` `StopClaude` |
 /// | `R` | `Review`, `m` `MergeInto`, `M` `CleanMerged`, `a` `ApplyPrState` |
 /// | `r`/`F5` | `Refresh`, `S` `CycleSort`, `H` `ToggleHideDone` |
@@ -122,6 +130,9 @@ pub const BINDINGS: &[Binding] = &[
     bind("y", Action::CopyPath, "Copy path", WT),
     bind("u", Action::OpenLink, "Open link", WT),
     bind("P", Action::Prune, "Prune stale worktrees", WT),
+    bind("b", Action::SwitchBranch, "Switch / create branch", GIT),
+    bind("U", Action::Pull, "Pull from upstream", GIT),
+    bind("B", Action::Rebase, "Rebase onto the base branch", GIT),
     bind(
         "e",
         Action::EditMeta,
@@ -216,6 +227,9 @@ fn plain_action(code: KeyCode) -> Option<Action> {
         KeyCode::Char('y') => Action::CopyPath,
         KeyCode::Char('u') => Action::OpenLink,
         KeyCode::Char('P') => Action::Prune,
+        KeyCode::Char('b') => Action::SwitchBranch,
+        KeyCode::Char('U') => Action::Pull,
+        KeyCode::Char('B') => Action::Rebase,
         KeyCode::Char('e') => Action::EditMeta,
         KeyCode::Char('N') => Action::EditNotes,
         KeyCode::Char('s') => Action::PickState,
@@ -298,7 +312,7 @@ mod tests {
                 b.action
             );
         }
-        assert_eq!(seen.len(), 35, "every Action variant must be bound");
+        assert_eq!(seen.len(), 38, "every Action variant must be bound");
     }
 
     #[test]
@@ -314,7 +328,7 @@ mod tests {
     #[test]
     fn groups_are_known_and_contiguous() {
         let groups = [
-            "Navigate", "Worktree", "Organize", "Claude", "Review", "View", "General",
+            "Navigate", "Worktree", "Git", "Organize", "Claude", "Review", "View", "General",
         ];
         let mut order = Vec::new();
         for b in BINDINGS {

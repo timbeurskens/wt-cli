@@ -13,6 +13,7 @@ use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
 
 use crate::claude::{self, ClaudeRun};
+use crate::compose::Writer;
 use crate::config::Config;
 use crate::git::{CommitInfo, NewWorktree, StatusSummary, validate_branch_name};
 use crate::github::{self, PullRequest};
@@ -1158,7 +1159,13 @@ fn cmd_merge(ctx: &Ctx, args: &MergeArgs, out: &mut dyn Write) -> anyhow::Result
         commit_first: args.commit.then(|| subject.clone()),
         message: merge::commit_message(style, &source_branch, &subject),
     };
-    let outcome = merge::merge(&ws.repo, &req).map_err(|e| match &e {
+    // An explicit message is used as given.
+    let writer = if args.message.is_some() {
+        Writer::default()
+    } else {
+        Writer::new(&ws.config)
+    };
+    let outcome = merge::merge(&ws.repo, &req, &writer).map_err(|e| match &e {
         merge::MergeError::SourceDirty { branch } => {
             anyhow::anyhow!("{branch} has uncommitted changes; pass --commit to commit them first")
         }
@@ -1182,7 +1189,15 @@ fn cmd_merge(ctx: &Ctx, args: &MergeArgs, out: &mut dyn Write) -> anyhow::Result
         let _ = claude::discard(&claude::run_dir(&ws.repo.common_dir, &source.info.key));
     }
 
-    if outcome.committed {
+    for note in &outcome.notes {
+        writeln!(out, "Note: {note}")?;
+    }
+    if outcome.committed && !writer.commit.is_empty() && outcome.notes.is_empty() {
+        writeln!(
+            out,
+            "Committed the uncommitted changes in {name} (message written by Claude)"
+        )?;
+    } else if outcome.committed {
         writeln!(
             out,
             "Committed the uncommitted changes in {name}: {subject}"

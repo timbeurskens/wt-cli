@@ -385,32 +385,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-
-    /// Run git in `dir` with a hermetic identity/config; panics on failure.
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(["-c", "init.defaultBranch=main", "-C"])
-            .arg(dir)
-            .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    }
+    use crate::testutil::git;
 
     fn commit(dir: &Path, file: &str, msg: &str) {
         fs::write(dir.join(file), msg).unwrap();

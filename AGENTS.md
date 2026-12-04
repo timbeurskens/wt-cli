@@ -47,7 +47,7 @@ ui/*                       pure rendering of `App` into a ratatui Frame
 app/*                      pure state machine: keys/messages -> state + effects
 workspace.rs               blocking façade combining repo + config + metadata
 git/*, meta/*, config.rs   git plumbing, metadata store, configuration
-claude.rs, github.rs, merge.rs, review.rs   feature back-ends
+claude.rs, compose.rs, github.rs, merge.rs, review.rs, sync.rs   feature back-ends
 model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs, fsutil.rs   leaf utilities
 ```
 

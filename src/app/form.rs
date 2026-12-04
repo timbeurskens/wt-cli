@@ -192,27 +192,17 @@ impl NewForm {
 
     /// Highlighted suggestion text, if any.
     pub fn highlighted(&self) -> Option<&str> {
-        self.suggestion
-            .and_then(|i| self.suggestions.get(i))
-            .map(String::as_str)
+        highlighted(&self.suggestions, self.suggestion)
     }
 
     /// Move the highlight down (`None` → first), clamped to the last entry.
     pub fn highlight_next(&mut self) {
-        if self.suggestions.is_empty() {
-            self.suggestion = None;
-            return;
-        }
-        let last = self.suggestions.len() - 1;
-        self.suggestion = Some(self.suggestion.map_or(0, |i| (i + 1).min(last)));
+        self.suggestion = highlight_next(&self.suggestions, self.suggestion);
     }
 
     /// Move the highlight up; moving up from the first entry clears it.
     pub fn highlight_prev(&mut self) {
-        self.suggestion = match self.suggestion {
-            Some(0) | None => None,
-            Some(i) => Some((i - 1).min(self.suggestions.len().saturating_sub(1))),
-        };
+        self.suggestion = highlight_prev(&self.suggestions, self.suggestion);
     }
 
     /// Replace the branch field with the highlighted suggestion.
@@ -224,6 +214,95 @@ impl NewForm {
         self.branch = Input::new(choice);
         self.suggestion = None;
         true
+    }
+}
+
+/// Switch the branch checked out in one worktree. Typing filters the
+/// existing branches; Ctrl-n/Ctrl-p (or Down/Up) highlight one and Tab
+/// copies it into the input; Enter switches to the highlighted branch, else
+/// to the typed one (created if needed); Esc cancels.
+#[derive(Debug, Clone)]
+pub struct SwitchForm {
+    pub key: WorktreeKey,
+    /// Display name of the worktree.
+    pub title: String,
+    pub path: PathBuf,
+    /// Branch checked out now (`None`: detached HEAD).
+    pub current: Option<String>,
+    pub branch: Input,
+    /// Local branches fuzzy-matching `branch` (best first, at most
+    /// [`SwitchForm::MAX_SUGGESTIONS`], excluding branches checked out in a
+    /// worktree).
+    pub suggestions: Vec<String>,
+    /// Highlighted suggestion.
+    pub suggestion: Option<usize>,
+    /// Validation error from the last submit attempt.
+    pub error: Option<String>,
+}
+
+impl SwitchForm {
+    /// Maximum number of branch suggestions.
+    pub const MAX_SUGGESTIONS: usize = 8;
+
+    /// Empty form for the worktree `key`.
+    pub fn new(key: WorktreeKey, title: String, path: PathBuf, current: Option<String>) -> Self {
+        Self {
+            key,
+            title,
+            path,
+            current,
+            branch: Input::default(),
+            suggestions: Vec::new(),
+            suggestion: None,
+            error: None,
+        }
+    }
+
+    /// The branch Enter switches to: the highlighted one, else the typed one.
+    pub fn choice(&self) -> &str {
+        highlighted(&self.suggestions, self.suggestion)
+            .unwrap_or_else(|| self.branch.value().trim())
+    }
+
+    /// See [`NewForm::highlight_next`].
+    pub fn highlight_next(&mut self) {
+        self.suggestion = highlight_next(&self.suggestions, self.suggestion);
+    }
+
+    /// See [`NewForm::highlight_prev`].
+    pub fn highlight_prev(&mut self) {
+        self.suggestion = highlight_prev(&self.suggestions, self.suggestion);
+    }
+
+    /// See [`NewForm::accept_suggestion`].
+    pub fn accept_suggestion(&mut self) -> bool {
+        let Some(choice) = highlighted(&self.suggestions, self.suggestion).map(str::to_owned)
+        else {
+            return false;
+        };
+        self.branch = Input::new(choice);
+        self.suggestion = None;
+        true
+    }
+}
+
+/// Text of suggestion `index`, if any.
+fn highlighted(suggestions: &[String], index: Option<usize>) -> Option<&str> {
+    index.and_then(|i| suggestions.get(i)).map(String::as_str)
+}
+
+/// Highlight after moving down from `index` (`None` → first), clamped to
+/// the last suggestion.
+fn highlight_next(suggestions: &[String], index: Option<usize>) -> Option<usize> {
+    let last = suggestions.len().checked_sub(1)?;
+    Some(index.map_or(0, |i| (i + 1).min(last)))
+}
+
+/// Highlight after moving up from `index`; up from the first clears it.
+fn highlight_prev(suggestions: &[String], index: Option<usize>) -> Option<usize> {
+    match index {
+        Some(0) | None => None,
+        Some(i) => Some((i - 1).min(suggestions.len().saturating_sub(1))),
     }
 }
 
