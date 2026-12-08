@@ -384,7 +384,7 @@ pub fn publish(repo: &Repo, key: WorktreeKey, req: &PublishRequest, writer: &Wri
     }
 }
 
-/// Pull, rebase or switch branches in `path` → `Msg::Synced`.
+/// Push, pull, rebase or switch branches in `path` → `Msg::Synced`.
 pub fn sync(repo: &Repo, key: WorktreeKey, path: &Path, op: SyncOp) -> Msg {
     Msg::Synced {
         key,
