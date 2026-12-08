@@ -14,6 +14,7 @@
 //!  compose.rs                 commit messages / PRs written by Claude in the user's style
 //!  github.rs, merge.rs        PRs/CI via `gh`; local merges between worktrees
 //!  sync.rs                    push, pull, rebase and branch switches per worktree
+//!  review.rs, semantic.rs     review diffs; entity-level change summaries (sem-core)
 //!  model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs, fsutil.rs   leaf utilities
 //! ```
 
@@ -32,6 +33,7 @@ pub mod meta;
 pub mod model;
 pub mod review;
 pub mod runtime;
+pub mod semantic;
 pub mod shell;
 pub mod sync;
 #[cfg(test)]

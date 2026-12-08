@@ -374,6 +374,7 @@ rename). `wt prune` drops entries for worktrees that no longer exist.
  claude.rs                  detached headless Claude Code runs per worktree
  compose.rs                 commit messages / PRs written by Claude in your style
  sync.rs                    push, pull, rebase and branch switches per worktree
+ semantic.rs                entity-level change summaries (sem-core)
  git/*, meta/*, config.rs   git plumbing, metadata store, configuration
  model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs   leaf utilities
 ```
@@ -397,6 +398,7 @@ rename). `wt prune` drops entries for worktrees that no longer exist.
   (text fields), nucleo-matcher (fuzzy matching), jiff (time), clap +
   clap_complete (CLI), serde/toml/serde_json, tempfile (atomic writes),
   open (URLs), directories, shell-words / shellexpand / path-clean,
+  sem-core (entity-level diffs; file contents still come from the git CLI),
   wait-timeout (bounded Claude calls).
 
 ## Development
