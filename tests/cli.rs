@@ -454,6 +454,15 @@ fn push_without_remote_fails() {
 }
 
 #[test]
+fn push_refuses_a_worktree_without_checkout() {
+    let fx = Fixture::new();
+    fx.ok(&["new", "feat/gone"]);
+    fs::remove_dir_all(fx.worktree_path("feat-gone")).unwrap();
+    let err = fx.fails(&["push", "feat/gone"]);
+    assert!(err.contains("there is no checkout here"), "{err}");
+}
+
+#[test]
 fn push_publishes_the_named_worktree() {
     let fx = Fixture::new().with_identity();
     let origin = fx.base.join("origin.git");

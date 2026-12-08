@@ -1231,13 +1231,11 @@ fn cmd_merge(ctx: &Ctx, args: &MergeArgs, out: &mut dyn Write) -> anyhow::Result
 
 fn cmd_push(ctx: &Ctx, query: Option<&str>, out: &mut dyn Write) -> anyhow::Result<()> {
     let ws = ctx.workspace()?;
-    let entries = ws.list_with_meta()?;
-    let entry = match query {
-        Some(q) => crate::workspace::resolve_in(&entries, q, &ctx.cwd)?,
-        None => crate::workspace::current_in(&entries, &ctx.cwd)
-            .context("not inside a worktree; name the worktree to push")?,
-    };
+    let entry = ws.resolve_or_current(query, &ctx.cwd)?;
     let name = entry.display_name();
+    if !entry.info.has_checkout() {
+        bail!("{name}: there is no checkout here");
+    }
     if claude_run(&ws, &entry.info.key).is_some_and(|r| r.is_running()) {
         bail!("Claude is still working in {name}; wait for it or stop it first");
     }

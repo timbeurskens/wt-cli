@@ -115,10 +115,11 @@ fn push_current(git: &Git) -> Result<String, String> {
     let remote = default_remote(&git.run(["remote"]).map_err(err)?)
         .ok_or("this repository has no remote to push to")?;
     let tracked = tracked_remote(git, &branch);
-    let ahead = match &tracked {
-        Some(_) => Some(count(git, "@{upstream}..HEAD")?),
-        None => None,
-    };
+    // An upstream deleted on the remote and pruned no longer resolves:
+    // `push` publishes the branch again, so report it as unpublished.
+    let ahead = tracked
+        .as_ref()
+        .and_then(|_| count(git, "@{upstream}..HEAD").ok());
     if ahead == Some(0) {
         return Ok("already up to date".to_owned());
     }
@@ -537,6 +538,23 @@ mod tests {
             run(&repo, &feat, &SyncOp::Push).unwrap(),
             "already up to date"
         );
+    }
+
+    #[test]
+    fn push_op_republishes_a_branch_whose_upstream_is_gone() {
+        let (tmp, repo, _root, feat, _) = setup();
+        let base = tmp.path().canonicalize().unwrap();
+        commit(&feat, "b.txt", "b\n");
+        run(&repo, &feat, &SyncOp::Push).unwrap();
+        // Deleted on merge, then pruned locally: `@{upstream}` is gone.
+        git(&base, &["--git-dir", "origin.git", "branch", "-D", "feat"]);
+        git(&feat, &["fetch", "-q", "--prune"]);
+        commit(&feat, "c.txt", "c\n");
+        assert_eq!(
+            run(&repo, &feat, &SyncOp::Push).unwrap(),
+            "published feat to origin"
+        );
+        assert!(remote_has(&base.join("origin.git"), "feat"));
     }
 
     #[test]
