@@ -29,8 +29,9 @@ key hints at the bottom.
 - **Create** worktrees with branch suggestions; paths follow a configurable
   template. **Remove** (optionally with the branch), **lock**, **prune**.
 - **Git without leaving the list**: switch (or create) the branch of a
-  worktree (`b`), pull (`U`) and rebase onto the base branch (`B`). A
-  pull or rebase that conflicts is aborted, so nothing is left half-done.
+  worktree (`b`), push (`O`), pull (`U`) and rebase onto the base branch
+  (`B`). A pull or rebase that conflicts is aborted, so nothing is left
+  half-done.
 - **Jump**: press Enter and your shell `cd`s into the worktree (with the
   shell integration). Open an editor or a shell in a worktree, copy its path
   (OSC 52, works over SSH), open its link in the browser.
@@ -107,6 +108,7 @@ Run `wt` anywhere inside a repository. Press `?` for this table in-app.
 | **Git** | |
 | `b` | Switch to another branch (or create one) |
 | `U` | Pull from the upstream branch |
+| `O` | Push to the remote (publishes a new branch; after a rebase forces with a lease) |
 | `B` | Rebase onto the base branch (`default_base`) |
 | **Organize** | |
 | `e` | Edit purpose, state, tags, link |
@@ -175,6 +177,7 @@ purpose as well.
 | `wt rm <query> [--force] [--delete-branch]` (alias `remove`) | Remove a worktree and its metadata (never the main worktree). |
 | `wt prune` | `git worktree prune`, then drop metadata of worktrees that no longer exist. |
 | `wt merge [<query>] [--into <query>] [--style merge\|ff\|squash] [--commit] [-m/--message <msg>]` | Merge a worktree's branch (default: the current one) into another worktree (default: the one with the base branch, else the main worktree). `--commit` commits uncommitted changes first. Marks the worktree `done`. |
+| `wt push [<query>]` | Push a worktree's branch (default: the current one): publishes it when the remote does not have it yet, pushes to the fork it tracks, forces with a lease after a rebase. Never commits or opens a pull request. |
 | `wt clean [-n/--dry-run]` | Remove merged worktrees with their branches: PR merged on GitHub, or merged by `wt merge` — and unchanged since. |
 | `wt init <zsh\|bash\|fish>` | Print the shell integration. |
 | `wt completions <shell>` | Print shell completions. |
@@ -229,7 +232,10 @@ a time; a new prompt replaces the record of the previous, finished run.
 - **Continue**: `C` opens Claude interactively on the run's session
   (`claude --resume <id>`), with `wt` suspended. For a quick follow-up
   without leaving `wt`, press `c` and pick *continue the last run's
-  session*.
+  session*. Without a `wt` run, `c` instead offers *continue the latest
+  session here* (`claude --continue`) when Claude Code has a session saved
+  for the worktree (under `$CLAUDE_CONFIG_DIR`, default `~/.claude`), e.g.
+  one you started yourself in a terminal there.
 - **Stop / dismiss**: `x` sends SIGTERM to a running Claude and everything
   it started (after confirmation). On a finished run, `x` deletes the
   record. Removing a worktree stops its run.
@@ -298,14 +304,17 @@ PR merged, or merged with `wt merge` — and force-deletes their branches
 at the commit that was merged and the worktree has no uncommitted or
 untracked files; everything else is listed as kept, with the reason.
 
-**Pull and rebase.** `U` runs `git pull` in the selected worktree
+**Push, pull and rebase.** `O` pushes the selected worktree's branch the
+same way accepting a review does (publishing it, pushing to the fork it
+tracks, forcing with a lease after a rebase) — without committing anything
+or opening a pull request. `U` runs `git pull` in the selected worktree
 (honouring your `pull.rebase` setting); `B` rebases its branch onto the
 base branch, fetching it first when it is a remote branch such as
 `origin/main`. Both refuse to start while a merge or rebase is in progress
 or files are conflicted, the rebase also with uncommitted changes. If
 either stops on conflicts it is aborted and the conflicting files are
-reported, so the worktree is exactly as it was. While a pull, rebase or branch
-switch runs, no other git action starts, and Claude, merges, publishing and
+reported, so the worktree is exactly as it was. While a push, pull, rebase or
+branch switch runs, no other git action starts, and Claude, merges, publishing and
 removal wait for that worktree.
 
 ### Messages in your style

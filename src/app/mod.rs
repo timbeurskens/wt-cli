@@ -26,7 +26,7 @@ pub use form::{
 pub use keymap::{Action, BINDINGS, Binding};
 pub use review::{GithubState, MergeForm, MergeTarget, REVIEW_PAGE, ReviewView};
 
-use crate::claude::{self, ClaudeRun, RunState};
+use crate::claude::{self, ClaudeRun, Resume, RunState};
 use crate::config::{Config, PathContext, render_worktree_path};
 use crate::fuzzy;
 use crate::git::{NewWorktree, WorktreeInfo, validate_branch_name};
@@ -467,6 +467,10 @@ impl App {
                 Vec::new()
             }
             Msg::Claude { key, epoch, result } => self.apply_claude(key, epoch, result),
+            Msg::ClaudeSession { key, found } => {
+                self.apply_claude_session(&key, found);
+                Vec::new()
+            }
             Msg::ClaudeStarted { key, result } => self.apply_claude_started(key, result),
             Msg::ClaudeExited { key } => self.load_claude([key]).into_iter().collect(),
             Msg::Prs(result) => {
@@ -791,8 +795,9 @@ impl App {
             Action::Prune => self.open_prune(),
             Action::SwitchBranch => self.open_switch(),
             Action::Pull => return self.pull_selected(),
+            Action::Push => return self.push_selected(),
             Action::Rebase => self.open_rebase(),
-            Action::RunClaude => self.open_claude_form(),
+            Action::RunClaude => return self.open_claude_form(),
             Action::OpenClaude => return self.open_claude(),
             Action::StopClaude => return self.stop_claude(),
             Action::Review => return self.open_review(),
@@ -1090,11 +1095,29 @@ impl App {
         Some((key, name, path, session))
     }
 
-    fn open_claude_form(&mut self) {
-        if let Some((key, name, path, session)) = self.idle_claude_target(|name| {
+    /// Open the prompt form. Without a previous run's session, look for one
+    /// Claude Code saved for the worktree (interactive or started elsewhere).
+    fn open_claude_form(&mut self) -> Vec<Effect> {
+        let Some((key, name, path, session)) = self.idle_claude_target(|name| {
             format!("Claude is already running in {name} — press x to stop it")
-        }) {
-            self.mode = Mode::ClaudePrompt(ClaudeForm::new(key, name, path, session));
+        }) else {
+            return Vec::new();
+        };
+        let find = session.is_none().then(|| Effect::FindClaudeSession {
+            key: key.clone(),
+            path: path.clone(),
+        });
+        self.mode = Mode::ClaudePrompt(ClaudeForm::new(key, name, path, session));
+        find.into_iter().collect()
+    }
+
+    /// Offer to continue the latest session if the form that asked is still
+    /// open and has nothing better to offer.
+    fn apply_claude_session(&mut self, key: &WorktreeKey, found: bool) {
+        if let Mode::ClaudePrompt(form) = &mut self.mode {
+            if found && form.key == *key && form.session.is_none() {
+                form.session = Some(Resume::Latest);
+            }
         }
     }
 
@@ -3416,7 +3439,13 @@ mod tests {
         give_claude(&mut app, &WorktreeKey::Main, None);
         give_claude(&mut app, &lkey("a"), None);
         select(&mut app, "a");
-        assert_empty(&ch(&mut app, 'c'));
+        assert_eq!(
+            ch(&mut app, 'c'),
+            vec![Effect::FindClaudeSession {
+                key: lkey("a"),
+                path: lpath("a"),
+            }]
+        );
         let Mode::ClaudePrompt(form) = &app.mode else {
             panic!("expected prompt form, got {:?}", app.mode)
         };
@@ -3486,9 +3515,64 @@ mod tests {
         assert_eq!(form.prompt.value(), "now add docs");
         let fx = press(&mut app, KeyCode::Enter);
         assert!(
-            matches!(&fx[..], [Effect::StartClaude { resume: Some(id), .. }] if id == "sess-1"),
+            matches!(&fx[..], [Effect::StartClaude { resume: Some(Resume::Id(id)), .. }] if id == "sess-1"),
             "{fx:?}"
         );
+    }
+
+    #[test]
+    fn prompt_form_offers_latest_session_once_found() {
+        let mut app = app_with(&["a", "b"]);
+        select(&mut app, "a");
+        ch(&mut app, 'c');
+        // Late or foreign answers change nothing.
+        app.handle_msg(Msg::ClaudeSession {
+            key: lkey("b"),
+            found: true,
+        });
+        app.handle_msg(Msg::ClaudeSession {
+            key: lkey("a"),
+            found: false,
+        });
+        let Mode::ClaudePrompt(form) = &app.mode else {
+            panic!("form open")
+        };
+        assert_eq!(form.session, None);
+
+        app.handle_msg(Msg::ClaudeSession {
+            key: lkey("a"),
+            found: true,
+        });
+        type_str(&mut app, "carry on");
+        press(&mut app, KeyCode::Tab);
+        ch(&mut app, ' ');
+        let fx = press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(
+                &fx[..],
+                [Effect::StartClaude {
+                    resume: Some(Resume::Latest),
+                    ..
+                }]
+            ),
+            "{fx:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_form_keeps_the_last_runs_session() {
+        let mut app = app_with(&["a"]);
+        select(&mut app, "a");
+        give_claude(&mut app, &lkey("a"), Some(crun(RunState::Succeeded)));
+        assert_empty(&ch(&mut app, 'c'));
+        app.handle_msg(Msg::ClaudeSession {
+            key: lkey("a"),
+            found: true,
+        });
+        let Mode::ClaudePrompt(form) = &app.mode else {
+            panic!("form open")
+        };
+        assert_eq!(form.session, Some(Resume::Id("sess-1".into())));
     }
 
     #[test]
@@ -4045,7 +4129,7 @@ mod tests {
         let fx = press(&mut app, KeyCode::Enter);
         assert!(fx.iter().any(|e| matches!(
             e,
-            Effect::StartClaude { resume: Some(s), .. } if s == "sess-1"
+            Effect::StartClaude { resume: Some(Resume::Id(s)), .. } if s == "sess-1"
         )));
         assert_eq!(
             view_key(&app),
@@ -4331,6 +4415,59 @@ mod tests {
         });
         assert_eq!(toast_text(&app), "pull in feat failed: boom");
         assert_eq!(toast_level(&app), Some(ToastLevel::Error));
+    }
+
+    #[test]
+    fn push_starts_a_sync_and_refuses_without_remote_or_branch() {
+        let mut app = git_app();
+        app.has_remote = false;
+        assert_empty(&ch(&mut app, 'O'));
+        assert!(
+            toast_text(&app).contains("no remote to push to"),
+            "{}",
+            toast_text(&app)
+        );
+
+        app.has_remote = true;
+        // A stale snapshot saying nothing is ahead must not stop the push.
+        feat_status(
+            &mut app,
+            StatusSummary {
+                upstream: Some("origin/feat".into()),
+                ahead: Some(0),
+                ..StatusSummary::default()
+            },
+        );
+        assert_eq!(
+            ch(&mut app, 'O'),
+            [Effect::Sync {
+                key: lkey("feat"),
+                path: lpath("feat"),
+                op: SyncOp::Push,
+            }]
+        );
+        assert_eq!(app.busy.as_deref(), Some("Pushing feat…"));
+        assert_empty(&ch(&mut app, 'O'));
+
+        app.handle_msg(Msg::Synced {
+            key: lkey("feat"),
+            op: SyncOp::Push,
+            result: Ok("pushed 1 commit to origin/feat".into()),
+        });
+        assert_eq!(toast_text(&app), "feat: pushed 1 commit to origin/feat");
+
+        let feat = app
+            .worktrees
+            .iter_mut()
+            .find(|w| w.info.key == lkey("feat"))
+            .expect("feat listed");
+        feat.info.branch = None;
+        assert_empty(&ch(&mut app, 'O'));
+        assert!(
+            toast_text(&app).contains("is detached"),
+            "{}",
+            toast_text(&app)
+        );
     }
 
     #[test]

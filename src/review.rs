@@ -171,7 +171,7 @@ pub fn publish_with(
         return Err(format!("{} has unresolved conflicts", req.branch));
     }
     // Before committing anything: without a remote there is nothing to do.
-    let remote = pick_remote(&git.run(["remote"]).map_err(err)?)
+    let remote = sync::default_remote(&git.run(["remote"]).map_err(err)?)
         .ok_or("this repository has no remote to push to — merge locally with m instead")?;
     let mut notes = Vec::new();
     let committed = !status.is_clean();
@@ -227,26 +227,12 @@ fn remote_ref(git: &crate::git::Git, remote: &str, branch: &str) -> String {
     if exists { tracking } else { branch.to_owned() }
 }
 
-/// `origin` if present, else the first remote listed by `git remote`.
-fn pick_remote(listing: &str) -> Option<String> {
-    let remotes: Vec<&str> = listing
-        .lines()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-        .collect();
-    remotes
-        .iter()
-        .find(|r| **r == "origin")
-        .or_else(|| remotes.first())
-        .map(|r| (*r).to_owned())
-}
-
 /// Whether the repository has any remote (decides between publishing a PR
 /// and merging locally).
 pub fn has_remote(repo: &Repo) -> bool {
     repo.git
         .run(["remote"])
-        .is_ok_and(|out| pick_remote(&out).is_some())
+        .is_ok_and(|out| sync::default_remote(&out).is_some())
 }
 
 /// PR body for work done by Claude: the purpose, the prompt (quoted) and
@@ -313,13 +299,6 @@ diff --git a/b.rs b/b.rs
         assert_eq!(d.patch.len(), MAX_DIFF_LINES);
         assert!(d.truncated);
         assert_eq!(d.added, MAX_DIFF_LINES + 5, "counts cover everything");
-    }
-
-    #[test]
-    fn remote_choice() {
-        assert_eq!(pick_remote(""), None);
-        assert_eq!(pick_remote("upstream\norigin\n").as_deref(), Some("origin"));
-        assert_eq!(pick_remote("fork\n").as_deref(), Some("fork"));
     }
 
     #[test]

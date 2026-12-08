@@ -7,6 +7,7 @@ pub use tui_input::Input;
 use tui_input::InputRequest;
 use tui_input::backend::crossterm::to_input_request;
 
+use crate::claude::Resume;
 use crate::meta::{WorkState, WorktreeMeta};
 use crate::model::WorktreeKey;
 
@@ -311,12 +312,12 @@ fn highlight_prev(suggestions: &[String], index: Option<usize>) -> Option<usize>
 pub enum ClaudeField {
     #[default]
     Prompt,
-    /// New session vs. continuing the previous run's session.
+    /// New session vs. continuing an earlier one.
     Session,
 }
 
 /// Run a Claude Code prompt in one worktree. Keys: Enter runs, Esc cancels;
-/// when the previous run left a session, Tab/Shift-Tab (or Down/Up) switch
+/// when there is a session to continue, Tab/Shift-Tab (or Down/Up) switch
 /// between the prompt and the session choice, which Left/Right or Space
 /// toggle.
 #[derive(Debug, Clone)]
@@ -327,8 +328,9 @@ pub struct ClaudeForm {
     /// Directory claude runs in.
     pub path: PathBuf,
     pub prompt: Input,
-    /// Session id of the previous run, which can be continued.
-    pub session: Option<String>,
+    /// Session that can be continued: the previous run's, else (once found,
+    /// see `Effect::FindClaudeSession`) the latest one in `path`.
+    pub session: Option<Resume>,
     /// Continue `session` instead of starting a new one.
     pub continue_session: bool,
     pub focus: ClaudeField,
@@ -344,7 +346,7 @@ impl ClaudeForm {
             title,
             path,
             prompt: Input::default(),
-            session,
+            session: session.map(Resume::Id),
             continue_session: false,
             focus: ClaudeField::Prompt,
             error: None,
@@ -361,7 +363,7 @@ impl ClaudeForm {
     }
 
     /// Session to resume when submitted.
-    pub fn resume(&self) -> Option<String> {
+    pub fn resume(&self) -> Option<Resume> {
         self.session.clone().filter(|_| self.continue_session)
     }
 }
@@ -479,7 +481,7 @@ mod tests {
         f.toggle_focus();
         assert_eq!(f.focus, ClaudeField::Session);
         f.continue_session = true;
-        assert_eq!(f.resume().as_deref(), Some("s1"));
+        assert_eq!(f.resume(), Some(Resume::Id("s1".into())));
         f.toggle_focus();
         assert_eq!(f.focus, ClaudeField::Prompt);
     }

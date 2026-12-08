@@ -210,6 +210,7 @@ impl Runtime {
             | Effect::Prune
             | Effect::SetLock { .. }
             | Effect::LoadClaude(_)
+            | Effect::FindClaudeSession { .. }
             | Effect::StartClaude { .. }
             | Effect::StopClaude { .. }
             | Effect::DismissClaude { .. }
@@ -241,7 +242,8 @@ impl Runtime {
 
     /// Interactive Claude Code in `dir` (resuming `session`), TUI suspended.
     fn open_claude(&mut self, dir: &Path, session: Option<&str>) -> io::Result<Result<(), String>> {
-        let argv = claude::interactive_argv(&self.app.config.claude_argv(), session);
+        let resume = session.map(|id| claude::Resume::Id(id.to_owned()));
+        let argv = claude::interactive_argv(&self.app.config.claude_argv(), resume.as_ref());
         self.run_interactive(&argv, dir)
     }
 

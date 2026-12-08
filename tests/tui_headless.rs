@@ -147,6 +147,10 @@ impl Harness {
                     .into_iter()
                     .map(|(key, epoch)| worker::load_claude(repo, key, epoch))
                     .collect(),
+                // The real lookup would read the developer's ~/.claude.
+                Effect::FindClaudeSession { key, .. } => {
+                    vec![Msg::ClaudeSession { key, found: false }]
+                }
                 // Synchronous like everything here: wait for the (fake)
                 // claude to exit, then report it like the runtime's waiter.
                 Effect::StartClaude {
@@ -159,7 +163,7 @@ impl Harness {
                     let req = StartRequest {
                         worktree: &path,
                         prompt: &prompt,
-                        resume: resume.as_deref(),
+                        resume: resume.as_ref(),
                         command: &command,
                         notify: None,
                         now: wt::timefmt::now(),
@@ -584,6 +588,28 @@ fn ctrl_c_and_q_quit() {
     h.key(KeyCode::Char('q'));
     assert!(h.app.should_quit);
     h.render();
+}
+
+#[test]
+fn push_from_the_tui_publishes_the_branch() {
+    let mut h = Harness::new();
+    assert_eq!(h.selected_name().as_deref(), Some("main"));
+    h.key(KeyCode::Char('O'));
+    assert_contains(&h.render()[0], "no remote to push to");
+
+    let origin = h.root.parent().unwrap().join("origin.git");
+    git(&h.root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+    git(
+        &h.root,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    h.app.has_remote = true;
+    h.key(KeyCode::Char('O'));
+    assert_contains(&h.render()[0], "main: published main to origin");
+    assert_eq!(
+        git(&h.root, &["rev-parse", "origin/main"]),
+        git(&h.root, &["rev-parse", "HEAD"])
+    );
 }
 
 #[test]

@@ -14,6 +14,8 @@ use crate::merge::{conflicted_files, file_list};
 /// A git operation on one worktree, started from the TUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncOp {
+    /// Push the checked-out branch, see [`push`].
+    Push,
     /// `git pull` from the branch's upstream (honouring `pull.rebase`).
     Pull,
     /// Rebase the checked-out branch onto `onto`, fetching it first when it
@@ -28,6 +30,7 @@ impl SyncOp {
     /// What the operation is called in messages, e.g. `"pull"`.
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Push => "push",
             Self::Pull => "pull",
             Self::Rebase { .. } => "rebase",
             Self::Switch { .. } => "branch switch",
@@ -40,6 +43,7 @@ impl SyncOp {
 pub fn run(repo: &Repo, path: &Path, op: &SyncOp) -> Result<String, String> {
     let git = repo.git.at(path);
     match op {
+        SyncOp::Push => push_current(&git),
         SyncOp::Pull => pull(repo, &git, path),
         SyncOp::Rebase { onto } => rebase(repo, &git, path, onto),
         SyncOp::Switch { branch } => switch(repo, &git, branch),
@@ -78,6 +82,56 @@ pub fn push(git: &Git, remote: &str, branch: &str) -> crate::Result<bool> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// `origin` if present, else the first remote in `listing` (the output
+/// of `git remote`).
+pub fn default_remote(listing: &str) -> Option<String> {
+    let remotes: Vec<&str> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .collect();
+    remotes
+        .iter()
+        .find(|r| **r == "origin")
+        .or_else(|| remotes.first())
+        .map(|r| (*r).to_owned())
+}
+
+/// Push the checked-out branch (see [`push`]) to the remote it tracks, else
+/// to [`default_remote`]; nothing is pushed when its own upstream already
+/// has every commit.
+fn push_current(git: &Git) -> Result<String, String> {
+    let err = |e: crate::Error| e.to_string();
+    let branch = git
+        .run(["branch", "--show-current"])
+        .map_err(err)?
+        .trim()
+        .to_owned();
+    if branch.is_empty() {
+        return Err("HEAD is detached — switch to a branch first".to_owned());
+    }
+    let remote = default_remote(&git.run(["remote"]).map_err(err)?)
+        .ok_or("this repository has no remote to push to")?;
+    let tracked = tracked_remote(git, &branch);
+    // An upstream deleted on the remote and pruned no longer resolves:
+    // `push` publishes the branch again, so report it as unpublished.
+    let ahead = tracked
+        .as_ref()
+        .and_then(|_| count(git, "@{upstream}..HEAD").ok());
+    if ahead == Some(0) {
+        return Ok("already up to date".to_owned());
+    }
+    let target = tracked.unwrap_or(remote);
+    let forced = push(git, &target, &branch).map_err(err)?;
+    Ok(match ahead {
+        _ if forced => format!(
+            "force-pushed {branch} to {target} with --force-with-lease (its history was rewritten)"
+        ),
+        Some(n) => format!("pushed {n} commit{} to {target}/{branch}", plural(n)),
+        None => format!("published {branch} to {target}"),
+    })
 }
 
 /// The remote whose branch of the same name `branch` tracks, if any.
@@ -448,6 +502,94 @@ mod tests {
         let theirs = remote_feat();
         assert!(push(&wt, "origin", "feat").is_err());
         assert_eq!(remote_feat(), theirs, "their commit survives");
+    }
+
+    #[test]
+    fn default_remote_prefers_origin() {
+        assert_eq!(default_remote(""), None);
+        assert_eq!(
+            default_remote("upstream\norigin\n").as_deref(),
+            Some("origin")
+        );
+        assert_eq!(default_remote("fork\n").as_deref(), Some("fork"));
+    }
+
+    #[test]
+    fn push_op_publishes_then_pushes_then_reports_up_to_date() {
+        let (tmp, repo, _root, feat, _) = setup();
+        let base = tmp.path().canonicalize().unwrap();
+        let remote_main = || git(&base, &["--git-dir", "origin.git", "rev-parse", "main"]);
+        let main_before = remote_main();
+        commit(&feat, "b.txt", "b\n");
+        assert_eq!(
+            run(&repo, &feat, &SyncOp::Push).unwrap(),
+            "published feat to origin"
+        );
+        assert!(remote_has(&base.join("origin.git"), "feat"));
+        assert_eq!(remote_main(), main_before, "main untouched");
+
+        commit(&feat, "c.txt", "c\n");
+        commit(&feat, "d.txt", "d\n");
+        assert_eq!(
+            run(&repo, &feat, &SyncOp::Push).unwrap(),
+            "pushed 2 commits to origin/feat"
+        );
+        assert_eq!(
+            run(&repo, &feat, &SyncOp::Push).unwrap(),
+            "already up to date"
+        );
+    }
+
+    #[test]
+    fn push_op_republishes_a_branch_whose_upstream_is_gone() {
+        let (tmp, repo, _root, feat, _) = setup();
+        let base = tmp.path().canonicalize().unwrap();
+        commit(&feat, "b.txt", "b\n");
+        run(&repo, &feat, &SyncOp::Push).unwrap();
+        // Deleted on merge, then pruned locally: `@{upstream}` is gone.
+        git(&base, &["--git-dir", "origin.git", "branch", "-D", "feat"]);
+        git(&feat, &["fetch", "-q", "--prune"]);
+        commit(&feat, "c.txt", "c\n");
+        assert_eq!(
+            run(&repo, &feat, &SyncOp::Push).unwrap(),
+            "published feat to origin"
+        );
+        assert!(remote_has(&base.join("origin.git"), "feat"));
+    }
+
+    #[test]
+    fn push_op_after_a_rebase_says_it_forced() {
+        let (_tmp, repo, root, feat, _) = setup();
+        commit(&feat, "b.txt", "b\n");
+        run(&repo, &feat, &SyncOp::Push).unwrap();
+        let other = other_clone(&root);
+        commit(&other, "x.txt", "x\n");
+        git(&other, &["push", "-q"]);
+        let onto = SyncOp::Rebase {
+            onto: "origin/main".into(),
+        };
+        run(&repo, &feat, &onto).unwrap();
+
+        assert_eq!(
+            run(&repo, &feat, &SyncOp::Push).unwrap(),
+            "force-pushed feat to origin with --force-with-lease (its history was rewritten)"
+        );
+    }
+
+    #[test]
+    fn push_op_refuses_detached_head_and_missing_remote() {
+        let (_tmp, repo, root, feat, _) = setup();
+        git(&feat, &["checkout", "-q", "--detach"]);
+        assert_eq!(
+            run(&repo, &feat, &SyncOp::Push).unwrap_err(),
+            "HEAD is detached — switch to a branch first"
+        );
+        git(&feat, &["checkout", "-q", "feat"]);
+        git(&root, &["remote", "remove", "origin"]);
+        assert_eq!(
+            run(&repo, &feat, &SyncOp::Push).unwrap_err(),
+            "this repository has no remote to push to"
+        );
     }
 
     #[test]

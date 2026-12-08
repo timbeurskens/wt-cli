@@ -508,7 +508,7 @@ pub(crate) mod test_support {
         App, AppInit, ClaudeField, ClaudeForm, ConfirmKind, Input, MergeForm, MergeTarget,
         MetaField, MetaForm, Mode, NewField, NewForm, ReviewView, SortKey, SwitchForm,
     };
-    use crate::claude::{ClaudeRun, RunState};
+    use crate::claude::{ClaudeRun, Resume, RunState};
     use crate::config::{Config, PathContext};
     use crate::git::{CommitInfo, FileChange, StatusSummary, WorktreeInfo};
     use crate::merge::CleanTarget;
@@ -812,7 +812,7 @@ pub(crate) mod test_support {
             )),
             Mode::ClaudePrompt(ClaudeForm {
                 prompt: Input::from("x".repeat(200)),
-                session: Some("sess-1".into()),
+                session: Some(Resume::Id("sess-1".into())),
                 continue_session: true,
                 focus: ClaudeField::Session,
                 error: Some("type a prompt for Claude".into()),

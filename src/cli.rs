@@ -23,6 +23,7 @@ use crate::model::WorktreeKey;
 use crate::review;
 use crate::runtime::{self, RunOptions};
 use crate::shell::{self, Shell};
+use crate::sync::{self, SyncOp};
 use crate::timefmt;
 use crate::worker;
 use crate::workspace::{Entry, Workspace};
@@ -103,6 +104,12 @@ pub enum Command {
     /// Merge a worktree's branch into another worktree (default: the current
     /// worktree into the one with the base branch).
     Merge(MergeArgs),
+    /// Push a worktree's branch (default: the current worktree), publishing
+    /// it when the remote does not have it yet. Never opens a pull request.
+    Push {
+        /// Worktree to push [default: the one containing the current directory].
+        query: Option<String>,
+    },
     /// Remove merged worktrees and their branches: PR merged on GitHub, or
     /// merged by `wt merge` — and unchanged since.
     Clean {
@@ -293,6 +300,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         } => cmd_rm(&ctx, &query, force, delete_branch, &mut out),
         Command::Prune => cmd_prune(&ctx, &mut out),
         Command::Merge(args) => cmd_merge(&ctx, &args, &mut out),
+        Command::Push { query } => cmd_push(&ctx, query.as_deref(), &mut out),
         Command::Clean { dry_run } => cmd_clean(&ctx, dry_run, &mut out),
         Command::Init { shell } => {
             out.write_all(shell::init_script(shell).as_bytes())?;
@@ -1220,6 +1228,22 @@ fn cmd_merge(ctx: &Ctx, args: &MergeArgs, out: &mut dyn Write) -> anyhow::Result
 }
 
 // ---------------------------------------------------------------- clean
+
+fn cmd_push(ctx: &Ctx, query: Option<&str>, out: &mut dyn Write) -> anyhow::Result<()> {
+    let ws = ctx.workspace()?;
+    let entry = ws.resolve_or_current(query, &ctx.cwd)?;
+    let name = entry.display_name();
+    if !entry.info.has_checkout() {
+        bail!("{name}: there is no checkout here");
+    }
+    if claude_run(&ws, &entry.info.key).is_some_and(|r| r.is_running()) {
+        bail!("Claude is still working in {name}; wait for it or stop it first");
+    }
+    let summary =
+        sync::run(&ws.repo, &entry.info.path, &SyncOp::Push).map_err(anyhow::Error::msg)?;
+    writeln!(out, "{name}: {summary}")?;
+    Ok(())
+}
 
 fn cmd_clean(ctx: &Ctx, dry_run: bool, out: &mut dyn Write) -> anyhow::Result<()> {
     let ws = ctx.workspace()?;
