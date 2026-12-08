@@ -1080,6 +1080,20 @@ fn cmd_diff(
     if !entry.info.has_checkout() {
         bail!("{name}: there is no checkout here");
     }
+    // An unusable default base falls back to HEAD (as in the review view); a
+    // ref the user typed must exist.
+    if let Some(base) = base {
+        let commit = format!("{base}^{{commit}}");
+        if ws
+            .repo
+            .git
+            .at(&entry.info.path)
+            .try_run(["rev-parse", "--verify", "-q", &commit])?
+            .is_none()
+        {
+            bail!("--base {base}: no such commit");
+        }
+    }
     let base = base.map(str::to_owned).or_else(|| ws.default_base());
     let diff = review::load(&ws.repo, &entry.info.path, base.as_deref())?;
     let summary = &diff.semantic;

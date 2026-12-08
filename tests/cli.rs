@@ -492,6 +492,9 @@ fn diff_lists_changed_entities_as_text_and_json() {
 
     let out = fx.ok(&["diff", "main"]);
     assert!(out.contains("no entity-level changes vs main"), "{out}");
+
+    let err = fx.fails(&["diff", "feat/x", "--base", "nosuchref"]);
+    assert!(err.contains("nosuchref"), "{err}");
 }
 
 #[test]

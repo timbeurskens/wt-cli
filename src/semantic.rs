@@ -4,12 +4,13 @@
 //! sem-core's types stay inside this module; the rest of `wt` sees only
 //! [`SemanticSummary`].
 
+use std::panic::AssertUnwindSafe;
 use std::sync::LazyLock;
 
 use rayon::prelude::*;
 use sem_core::git::types::{FileChange, FileStatus};
 use sem_core::model::change::ChangeType as SemChange;
-use sem_core::parser::differ::compute_semantic_diff;
+use sem_core::parser::differ::{DiffResult, compute_semantic_diff};
 use sem_core::parser::plugins::create_default_registry;
 use sem_core::parser::registry::ParserRegistry;
 use serde::Serialize;
@@ -298,9 +299,27 @@ static REGISTRY: LazyLock<ParserRegistry> = LazyLock::new(create_default_registr
 
 /// Entity-level diff of `changes`.
 pub fn summarize(changes: &[FileChange]) -> SemanticSummary {
-    let diff = compute_semantic_diff(changes, &REGISTRY, None, None);
+    summarize_with(changes, |c| compute_semantic_diff(c, &REGISTRY, None, None))
+}
+
+fn summarize_with(
+    changes: &[FileChange],
+    differ: impl FnOnce(&[FileChange]) -> DiffResult,
+) -> SemanticSummary {
+    // sem-core guards its parsers, not all of its matching: a panic there
+    // must not take the review (or the TUI) down with it.
+    let Ok(diff) = std::panic::catch_unwind(AssertUnwindSafe(|| differ(changes))) else {
+        return SemanticSummary {
+            skipped: vec!["semantic diff unavailable: sem-core panicked".into()],
+            ..SemanticSummary::default()
+        };
+    };
     let mut summary = SemanticSummary::default();
     for change in diff.changes {
+        // Blank lines and comments between items.
+        if change.entity_type == "orphan" && change.structural_change == Some(false) {
+            continue;
+        }
         if change.entity_type == "chunk" {
             match summary
                 .regions
@@ -315,24 +334,46 @@ pub fn summarize(changes: &[FileChange]) -> SemanticSummary {
             }
             continue;
         }
+        // sem reports renames and moves even when the code changed too; a
+        // review must not present such an edit as "only moved".
+        let edited = match change.change_type {
+            SemChange::Renamed => match (&change.before_content, &change.old_entity_name) {
+                (Some(before), Some(old)) => {
+                    Some(before.replace(old.as_str(), &change.entity_name)) != change.after_content
+                }
+                _ => false,
+            },
+            _ => change.before_content != change.after_content,
+        };
         let (kind, from) = match change.change_type {
             SemChange::Added => (ChangeKind::Added, None),
             SemChange::Modified => (ChangeKind::Modified, None),
             SemChange::Deleted => (ChangeKind::Deleted, None),
+            SemChange::Renamed if edited => (ChangeKind::Modified, change.old_entity_name.clone()),
             SemChange::Renamed => (ChangeKind::Renamed, change.old_entity_name.clone()),
+            SemChange::Reordered if edited => (ChangeKind::Modified, None),
             SemChange::Reordered => (ChangeKind::Reordered, None),
             SemChange::Moved => match change.old_file_path.clone() {
-                Some(old) if old != change.file_path => (ChangeKind::Moved, Some(old)),
+                Some(old) if old != change.file_path => {
+                    let kind = if edited {
+                        ChangeKind::Modified
+                    } else {
+                        ChangeKind::Moved
+                    };
+                    (kind, Some(old))
+                }
                 // Within the file, sem calls an entity moved whenever its
                 // parent's id changed — e.g. once a second `impl App` block
-                // exists. What matters is whether its code changed…
-                _ if change.before_content != change.after_content => (ChangeKind::Modified, None),
+                // exists, or lines shift above one of two such blocks
+                // (`impl::App@L9`). What matters is whether its code changed…
+                _ if edited => (ChangeKind::Modified, None),
                 // …or whether it really went to another parent.
                 _ => {
                     let old_parent = change
                         .old_parent_id
                         .as_deref()
-                        .and_then(|id| id.rsplit("::").next());
+                        .and_then(|id| id.rsplit("::").next())
+                        .map(|p| p.split('@').next().unwrap_or(p));
                     if old_parent == change.parent_name.as_deref() {
                         continue;
                     }
@@ -467,6 +508,94 @@ mod tests {
             ],
             "{:#?}",
             s.entities
+        );
+    }
+
+    #[test]
+    fn shifting_existing_duplicate_parents_reports_nothing() {
+        let body = "struct App;\n\nimpl App {\n    fn a(&self) -> u32 {\n        1\n    }\n}\n\nimpl App {\n    fn b(&self) -> u32 {\n        2\n    }\n}\n";
+        let s = summarize(&[change(
+            "src/app.rs",
+            None,
+            Some(body),
+            Some(&format!("use std::fmt;\n\n{body}")),
+        )]);
+        assert!(
+            s.entities.iter().all(|e| e.kind != "function"),
+            "{:#?}",
+            s.entities
+        );
+    }
+
+    #[test]
+    fn renames_and_moves_that_also_edit_are_modified() {
+        let s = summarize(&[
+            change(
+                "src/a.rs",
+                None,
+                Some(
+                    "fn alpha(z: u32) -> u32 {\n    let a = z + 1;\n    let b = a * 2;\n    let c = b - 3;\n    let d = c / 5;\n    d + a + b\n}\n",
+                ),
+                Some(
+                    "fn beta(z: u32) -> u32 {\n    let a = z + 1;\n    let b = a * 2;\n    let c = b - 4;\n    let d = c / 5;\n    d + a + b\n}\n",
+                ),
+            ),
+            change(
+                "src/b.rs",
+                None,
+                Some("fn gamma(z: u32) -> u32 {\n    z * 7\n}\n"),
+                Some("fn delta(z: u32) -> u32 {\n    z * 7\n}\n"),
+            ),
+            change(
+                "src/to.rs",
+                Some("src/from.rs"),
+                Some("fn kept() -> u32 {\n    1\n}\n\nfn tuned() -> u32 {\n    2\n}\n"),
+                Some("fn kept() -> u32 {\n    1\n}\n\nfn tuned() -> u32 {\n    3\n}\n"),
+            ),
+        ]);
+        let rows: Vec<_> = s
+            .entities
+            .iter()
+            .map(|e| (e.name.as_str(), e.change, e.from.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("beta", ChangeKind::Modified, Some("alpha")),
+                ("delta", ChangeKind::Renamed, Some("gamma")),
+                ("kept", ChangeKind::Moved, Some("src/from.rs")),
+                ("tuned", ChangeKind::Modified, Some("src/from.rs")),
+            ]
+        );
+    }
+
+    #[test]
+    fn blank_lines_and_comments_between_items_are_not_listed() {
+        let s = summarize(&[change(
+            "src/new.rs",
+            None,
+            None,
+            Some("use std::fmt;\n\n/// One.\nfn one() {}\n\n// gap\n\nfn two() {}\n"),
+        )]);
+        assert!(
+            s.entities
+                .iter()
+                .all(|e| !(e.kind == "top-level" && e.cosmetic)),
+            "{:#?}",
+            s.entities
+        );
+        assert!(s.entities.iter().any(|e| e.name == "two"));
+    }
+
+    #[test]
+    fn a_panicking_differ_becomes_a_note() {
+        let s = summarize_with(&[], |_| panic!("boom"));
+        assert_eq!(
+            s,
+            SemanticSummary {
+                skipped: vec!["semantic diff unavailable: sem-core panicked".into()],
+                ..SemanticSummary::default()
+            }
         );
     }
 
