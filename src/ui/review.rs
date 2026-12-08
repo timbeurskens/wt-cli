@@ -5,17 +5,16 @@ use std::borrow::Cow;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
 use super::{detail, hint_line, theme, truncate};
-use crate::app::{App, ReviewView};
+use crate::app::{App, RESULT_LINES, ReviewView};
 use crate::claude;
 use crate::model::Load;
 use crate::review::ReviewDiff;
-
-/// Lines of Claude's result shown above the diff.
-const RESULT_LINES: usize = 6;
+use crate::semantic::{ChangeKind, EntityDiff, SemanticSummary};
 
 pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, view: &ReviewView) {
     let queue = app.review_queue();
@@ -96,7 +95,7 @@ fn patch_line(line: &str) -> Line<'_> {
 
 /// Everything above the patch: the run's prompt and result, the diff
 /// summary, commits and untracked files.
-fn lines(app: &App, view: &ReviewView, width: usize) -> Vec<Line<'static>> {
+pub(super) fn lines(app: &App, view: &ReviewView, width: usize) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     if let Some(run) = app.claude_of(&view.key) {
         out.push(detail::claude_status_line(app, run));
@@ -186,6 +185,95 @@ fn diff_header(app: &App, diff: &ReviewDiff, width: usize) -> Vec<Line<'static>>
             Span::raw(file.clone()),
         ]));
     }
+    out.extend(entity_lines(&diff.semantic, width));
     out.push(Line::default());
     out
+}
+
+/// The changed functions, types and sections, file by file. Line count:
+/// see `App::review_header_len`.
+fn entity_lines(summary: &SemanticSummary, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    if !summary.is_empty() {
+        let counts = summary.counts();
+        let mut line = vec![Span::styled("entities ", theme::label())];
+        for (n, glyph, style) in [
+            (counts.added, "+", theme::clean()),
+            (counts.modified, "~", theme::modified()),
+            (counts.deleted, "−", theme::error()),
+            (counts.moved, "→", theme::branch()),
+        ] {
+            if n > 0 {
+                line.push(Span::styled(format!(" {glyph}{n}"), style));
+            }
+        }
+        if counts.cosmetic > 0 {
+            line.push(Span::styled(
+                format!(" · {} format-only", counts.cosmetic),
+                theme::dim(),
+            ));
+        }
+        out.push(Line::from(line));
+        for group in summary.by_file() {
+            let mut file = vec![Span::styled(format!("  {}", group.file), theme::bold())];
+            if group.regions > 0 {
+                file.push(Span::styled(
+                    format!(
+                        "  ~{} region{}",
+                        group.regions,
+                        if group.regions == 1 { "" } else { "s" }
+                    ),
+                    theme::modified(),
+                ));
+            }
+            out.push(Line::from(file));
+            out.extend(group.entities.iter().map(entity_line));
+        }
+    }
+    if !summary.skipped.is_empty() {
+        let n = summary.skipped.len();
+        let text = format!(
+            "  {n} file{} not analysed: {}",
+            if n == 1 { "" } else { "s" },
+            summary.skipped.join(", ")
+        );
+        out.push(Line::styled(
+            truncate(&text, width).into_owned(),
+            theme::dim(),
+        ));
+    }
+    out
+}
+
+fn entity_line(entity: &EntityDiff) -> Line<'static> {
+    let glyph_style = if entity.cosmetic {
+        theme::dim()
+    } else {
+        match entity.change {
+            ChangeKind::Added => theme::clean(),
+            ChangeKind::Modified => theme::modified(),
+            ChangeKind::Deleted => theme::error(),
+            ChangeKind::Moved | ChangeKind::Renamed | ChangeKind::Reordered => theme::branch(),
+        }
+    };
+    let name_style = if entity.cosmetic {
+        theme::dim()
+    } else {
+        Style::default()
+    };
+    let mut spans = vec![
+        Span::styled(format!("    {} ", entity.glyph()), glyph_style),
+        Span::styled(format!("{} ", entity.kind), theme::dim()),
+        Span::styled(entity.name.clone(), name_style),
+    ];
+    if let Some(from) = &entity.from {
+        spans.push(Span::styled(format!(" from {from}"), theme::dim()));
+    }
+    if let Some(lines) = entity.lines_label() {
+        spans.push(Span::styled(format!("  {lines}"), theme::dim()));
+    }
+    if entity.cosmetic {
+        spans.push(Span::styled("  format only", theme::dim()));
+    }
+    Line::from(spans)
 }

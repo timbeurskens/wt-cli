@@ -24,7 +24,7 @@ pub use form::{
     ClaudeField, ClaudeForm, Input, MetaField, MetaForm, NewField, NewForm, SwitchForm,
 };
 pub use keymap::{Action, BINDINGS, Binding};
-pub use review::{GithubState, MergeForm, MergeTarget, REVIEW_PAGE, ReviewView};
+pub use review::{GithubState, MergeForm, MergeTarget, RESULT_LINES, REVIEW_PAGE, ReviewView};
 
 use crate::claude::{self, ClaudeRun, Resume, RunState};
 use crate::config::{Config, PathContext, render_worktree_path};

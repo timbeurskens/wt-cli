@@ -515,6 +515,7 @@ pub(crate) mod test_support {
     use crate::meta::{MetaFile, WorkState, WorktreeMeta};
     use crate::model::{GitSnapshot, Load, Worktree, WorktreeKey};
     use crate::review::{PublishRequest, ReviewDiff};
+    use crate::semantic::{ChangeKind, EntityDiff, Regions, SemanticSummary};
 
     pub const NOW: i64 = 1_750_000_000;
 
@@ -934,6 +935,49 @@ pub(crate) mod test_support {
             timestamp: NOW - 60,
         }];
         diff.untracked = vec!["src/token_cache.rs".into()];
+        let entity = |file: &str, kind: &str, name: &str, change, cosmetic, lines| EntityDiff {
+            file: file.into(),
+            kind: kind.into(),
+            name: name.into(),
+            change,
+            from: None,
+            cosmetic,
+            lines: Some(lines),
+            old_lines: None,
+        };
+        diff.semantic = SemanticSummary {
+            entities: vec![
+                entity(
+                    "src/auth.rs",
+                    "function",
+                    "refresh",
+                    ChangeKind::Modified,
+                    false,
+                    (1, 1),
+                ),
+                entity(
+                    "src/auth.rs",
+                    "function",
+                    "normalize",
+                    ChangeKind::Modified,
+                    true,
+                    (5, 7),
+                ),
+                entity(
+                    "src/token_cache.rs",
+                    "struct",
+                    "TokenCache",
+                    ChangeKind::Added,
+                    false,
+                    (1, 4),
+                ),
+            ],
+            regions: vec![Regions {
+                file: "Cargo.lock".into(),
+                count: 4,
+            }],
+            skipped: vec!["logo.png (binary)".into()],
+        };
         diff
     }
 
@@ -1311,6 +1355,51 @@ mod tests {
         assert!(s.contains("a merge"), "accept merges without a remote: {s}");
         app.has_remote = true;
         assert!(screen(&app, 120, 40).contains("a publish PR"));
+    }
+
+    #[test]
+    fn review_view_lists_changed_entities() {
+        let mut app = test_support::app_with_claude();
+        app.mode = test_support::all_modes()
+            .into_iter()
+            .find(|m| matches!(m, Mode::Review(v) if matches!(v.diff, Load::Ready(_)) && v.scroll == 0))
+            .unwrap();
+        let s = screen(&app, 120, 40);
+        for needle in [
+            "entities",
+            "+1",
+            "~2",
+            "1 format-only",
+            "function refresh",
+            "L1",
+            "format only",
+            "struct TokenCache",
+            "Cargo.lock",
+            "~4 regions",
+            "1 file not analysed: logo.png (binary)",
+        ] {
+            assert!(s.contains(needle), "{needle}: {s}");
+        }
+    }
+
+    #[test]
+    fn review_header_len_matches_rendered_header() {
+        let app = test_support::app_with_claude();
+        let mut checked = 0;
+        for mode in test_support::all_modes() {
+            if let Mode::Review(view) = &mode {
+                for width in [20, 60, 120] {
+                    assert_eq!(
+                        review::lines(&app, view, width).len(),
+                        app.review_header_len(view),
+                        "{:?} at {width}",
+                        view.diff
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 2, "fixtures cover several review states");
     }
 
     #[test]

@@ -66,6 +66,15 @@ pub struct SemanticSummary {
     pub skipped: Vec<String>,
 }
 
+/// The changes of one file, see [`SemanticSummary::by_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileGroup<'a> {
+    pub file: &'a str,
+    pub entities: &'a [EntityDiff],
+    /// Changed regions outside entities.
+    pub regions: usize,
+}
+
 /// Entity counts by kind of change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -82,6 +91,36 @@ impl SemanticSummary {
     /// No entities and no changed regions (skipped files do not count).
     pub fn is_empty(&self) -> bool {
         self.entities.is_empty() && self.regions.is_empty()
+    }
+
+    /// One group per file: files with entities first (in entity order),
+    /// then files that only have changed regions.
+    pub fn by_file(&self) -> Vec<FileGroup<'_>> {
+        let regions_of = |file: &str| {
+            self.regions
+                .iter()
+                .find(|r| r.file == file)
+                .map_or(0, |r| r.count)
+        };
+        let mut groups: Vec<FileGroup<'_>> = self
+            .entities
+            .chunk_by(|a, b| a.file == b.file)
+            .map(|entities| FileGroup {
+                file: &entities[0].file,
+                entities,
+                regions: regions_of(&entities[0].file),
+            })
+            .collect();
+        for r in &self.regions {
+            if !self.entities.iter().any(|e| e.file == r.file) {
+                groups.push(FileGroup {
+                    file: &r.file,
+                    entities: &[],
+                    regions: r.count,
+                });
+            }
+        }
+        groups
     }
 
     pub fn counts(&self) -> Counts {
@@ -521,6 +560,37 @@ mod tests {
         let s = load(&Git::new(&root), Some("HEAD"), &untracked).unwrap();
         assert_eq!(s.entities.len(), MAX_FILES);
         assert_eq!(s.skipped, ["5 more files not analysed"]);
+    }
+
+    #[test]
+    fn by_file_groups_entities_then_lists_region_only_files() {
+        let at = |file: &str| EntityDiff {
+            file: file.into(),
+            ..entity(ChangeKind::Modified, Some((1, 1)), None)
+        };
+        let s = SemanticSummary {
+            entities: vec![at("a.rs"), at("a.rs"), at("b.rs")],
+            regions: vec![
+                Regions {
+                    file: "Cargo.lock".into(),
+                    count: 3,
+                },
+                Regions {
+                    file: "b.rs".into(),
+                    count: 1,
+                },
+            ],
+            skipped: Vec::new(),
+        };
+        let groups: Vec<_> = s
+            .by_file()
+            .iter()
+            .map(|g| (g.file, g.entities.len(), g.regions))
+            .collect();
+        assert_eq!(
+            groups,
+            [("a.rs", 2, 0), ("b.rs", 1, 1), ("Cargo.lock", 0, 3)]
+        );
     }
 
     #[test]

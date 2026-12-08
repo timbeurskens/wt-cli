@@ -18,6 +18,8 @@ use crate::review::{self, PublishOutcome, PublishRequest, ReviewDiff};
 
 /// Lines moved by a page in the review view.
 pub const REVIEW_PAGE: usize = PAGE * 2;
+/// Lines of Claude's result the review view shows above the diff.
+pub const RESULT_LINES: usize = 6;
 
 /// Pull requests as last fetched with `gh`.
 #[derive(Debug, Clone, Default)]
@@ -46,11 +48,47 @@ pub struct ReviewView {
     pub scroll: usize,
 }
 
-impl ReviewView {
-    /// Upper bound of `scroll`: roughly the rendered line count.
-    pub fn max_scroll(&self) -> usize {
-        match &self.diff {
-            Load::Ready(d) => d.patch.len() + d.commits.len() + d.untracked.len() + 8,
+impl App {
+    /// Lines the review view shows above the patch — exactly what
+    /// `ui::review` renders there (it truncates, never wraps), so jumps can
+    /// land on a given patch line.
+    pub fn review_header_len(&self, view: &ReviewView) -> usize {
+        let run = self.claude_of(&view.key).map_or(0, |run| {
+            let result = run
+                .result
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .lines()
+                .count();
+            // Status, prompt, result (capped, with a "more" line), blank.
+            2 + result.min(RESULT_LINES) + usize::from(result > RESULT_LINES) + 1
+        });
+        let diff = match &view.diff {
+            Load::Ready(d) if !d.is_empty() => {
+                let s = &d.semantic;
+                let entities = if s.is_empty() {
+                    0
+                } else {
+                    1 + s.by_file().len() + s.entities.len()
+                };
+                // Summary, commits, untracked, entities, skipped, blank.
+                1 + d.commits.len()
+                    + d.untracked.len()
+                    + entities
+                    + usize::from(!s.skipped.is_empty())
+                    + 1
+            }
+            _ => 1,
+        };
+        run + diff
+    }
+
+    /// Upper bound of the review view's `scroll`: header, patch and the
+    /// truncation note.
+    pub fn review_max_scroll(&self, view: &ReviewView) -> usize {
+        match &view.diff {
+            Load::Ready(d) => self.review_header_len(view) + d.patch.len() + 1,
             _ => 0,
         }
     }
@@ -268,7 +306,7 @@ impl App {
 
     pub(super) fn key_review(&mut self, key: KeyEvent, mut view: ReviewView) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let max = view.max_scroll();
+        let max = self.review_max_scroll(&view);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return Vec::new(),
             KeyCode::Char('d') if ctrl => view.scroll = (view.scroll + REVIEW_PAGE).min(max),
