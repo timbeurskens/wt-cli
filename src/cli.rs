@@ -22,6 +22,7 @@ use crate::meta::{MergeRecord, WorkState, WorktreeMeta, parse_tags};
 use crate::model::WorktreeKey;
 use crate::review;
 use crate::runtime::{self, RunOptions};
+use crate::semantic::{EntityDiff, Regions, SemanticSummary};
 use crate::shell::{self, Shell};
 use crate::sync::{self, SyncOp};
 use crate::timefmt;
@@ -86,6 +87,18 @@ pub enum Command {
     Show {
         /// Branch, directory name, key, path or fuzzy text.
         query: Option<String>,
+    },
+    /// List the functions, types and sections a worktree changed since its
+    /// base (committed, uncommitted and untracked work).
+    Diff {
+        /// Worktree [default: the one containing the current directory].
+        query: Option<String>,
+        /// Compare against this ref [default: the base branch].
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+        /// Emit JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Remove a worktree and its metadata.
     #[command(visible_alias = "remove")]
@@ -293,6 +306,9 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Set(args) => cmd_set(&ctx, &args, &mut out),
         Command::Show { query } => cmd_show(&ctx, query.as_deref(), &mut out),
+        Command::Diff { query, base, json } => {
+            cmd_diff(&ctx, query.as_deref(), base.as_deref(), json, &mut out)
+        }
         Command::Rm {
             query,
             force,
@@ -1037,6 +1053,116 @@ fn render_show_claude(s: &mut String, run: &ClaudeRun, now: i64) {
     if let Some(id) = run.session_id.as_deref().filter(|_| !run.is_running()) {
         let _ = writeln!(s, "    resume: claude --resume {id}");
     }
+}
+
+// ---------------------------------------------------------------- diff
+
+/// Stable JSON shape of `wt diff --json`.
+#[derive(Debug, Serialize)]
+struct DiffJson<'a> {
+    worktree: &'a str,
+    base: &'a str,
+    entities: &'a [EntityDiff],
+    regions: &'a [Regions],
+    skipped: &'a [String],
+}
+
+fn cmd_diff(
+    ctx: &Ctx,
+    query: Option<&str>,
+    base: Option<&str>,
+    json: bool,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let ws = ctx.workspace()?;
+    let entry = ws.resolve_or_current(query, &ctx.cwd)?;
+    let name = entry.display_name();
+    if !entry.info.has_checkout() {
+        bail!("{name}: there is no checkout here");
+    }
+    let base = base.map(str::to_owned).or_else(|| ws.default_base());
+    let diff = review::load(&ws.repo, &entry.info.path, base.as_deref())?;
+    let summary = &diff.semantic;
+    if json {
+        let item = DiffJson {
+            worktree: &name,
+            base: &diff.base,
+            entities: &summary.entities,
+            regions: &summary.regions,
+            skipped: &summary.skipped,
+        };
+        writeln!(out, "{}", serde_json::to_string_pretty(&item)?)?;
+    } else {
+        out.write_all(render_diff(&name, &diff.base, summary).as_bytes())?;
+    }
+    Ok(())
+}
+
+/// `wt diff` as text: a headline, then the changes file by file.
+fn render_diff(name: &str, base: &str, summary: &SemanticSummary) -> String {
+    let mut s = String::new();
+    if summary.is_empty() {
+        let _ = writeln!(s, "{name}: no entity-level changes vs {base}");
+    } else {
+        let counts = summary.counts();
+        let n = summary.entities.len();
+        let changes: Vec<String> = [
+            (counts.added, "+"),
+            (counts.modified, "~"),
+            (counts.deleted, "−"),
+            (counts.moved, "→"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, glyph)| format!("{glyph}{n}"))
+        .collect();
+        let mut detail = Vec::new();
+        if !changes.is_empty() {
+            detail.push(changes.join(" "));
+        }
+        if counts.cosmetic > 0 {
+            detail.push(format!("{} format-only", counts.cosmetic));
+        }
+        let _ = write!(
+            s,
+            "{name}: {n} entit{} vs {base}",
+            if n == 1 { "y" } else { "ies" }
+        );
+        if detail.is_empty() {
+            s.push('\n');
+        } else {
+            let _ = writeln!(s, " ({})", detail.join(", "));
+        }
+        for group in summary.by_file() {
+            s.push_str(group.file);
+            if group.regions > 0 {
+                let _ = write!(
+                    s,
+                    "  ~{} region{}",
+                    group.regions,
+                    if group.regions == 1 { "" } else { "s" }
+                );
+            }
+            s.push('\n');
+            for e in group.entities {
+                let _ = write!(s, "  {} {} {}", e.glyph(), e.kind, e.name);
+                if let Some(from) = &e.from {
+                    let _ = write!(s, " from {from}");
+                }
+                if let Some(lines) = e.lines_label() {
+                    let _ = write!(s, "  {lines}");
+                }
+                if e.cosmetic {
+                    s.push_str("  (format only)");
+                }
+                s.push('\n');
+            }
+        }
+    }
+    if !summary.skipped.is_empty() {
+        let _ = writeln!(s, "not analysed: {}", summary.skipped.join(", "));
+    }
+    s
 }
 
 // ---------------------------------------------------------------- rm / prune

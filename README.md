@@ -43,6 +43,9 @@ key hints at the bottom.
 - **Review queue**: `R` steps through finished Claude runs with their full
   diff against the base branch. Accept, follow up, dismiss or discard each
   one without leaving the keyboard.
+- **Semantic diffs**: the review view and `wt diff` list the functions,
+  types and sections that changed (via sem-core), mark formatting-only
+  edits, and `{` / `}` jump between them.
 - **Merge between worktrees** (`m`, `wt merge`): land a worktree's branch in
   another worktree locally — merge commit, fast-forward or squash. Works in
   repositories without any remote; conflicts are rolled back.
@@ -175,6 +178,7 @@ purpose as well.
 | `wt path <query>` | Print a worktree's path, e.g. `code "$(wt path login)"`. |
 | `wt set [<query>] [--purpose …] [--state …] [--tag <t>]… [--clear-tags] [--link …] [--clear-link] [--pin \| --unpin] [--notes <text>\|-]` | Update metadata; defaults to the worktree you are in. `--notes -` reads stdin. |
 | `wt show [<query>]` | Details: purpose, state, tags, link, status, recent commits, the latest Claude run, notes. |
+| `wt diff [<query>] [--base <ref>] [--json]` | Which functions, types and sections a worktree changed since its base (committed, uncommitted and untracked), formatting-only edits marked. `--json` for scripts and agents. |
 | `wt rm <query> [--force] [--delete-branch]` (alias `remove`) | Remove a worktree and its metadata (never the main worktree). |
 | `wt prune` | `git worktree prune`, then drop metadata of worktrees that no longer exist. |
 | `wt merge [<query>] [--into <query>] [--style merge\|ff\|squash] [--commit] [-m/--message <msg>]` | Merge a worktree's branch (default: the current one) into another worktree (default: the one with the base branch, else the main worktree). `--commit` commits uncommitted changes first. Marks the worktree `done`. |
