@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use crate::claude::ClaudeRun;
+use crate::claude::{ClaudeRun, Resume};
 use crate::git::{NewWorktree, WorktreeInfo};
 use crate::github::{PrError, PullRequest};
 use crate::merge::{CleanTarget, MergeOutcome, MergeRequest};
@@ -64,6 +64,9 @@ pub enum Effect {
     /// Read the Claude run of each worktree → one [`Msg::Claude`] each,
     /// echoing the epoch (see `App::claude_epoch`).
     LoadClaude(Vec<(WorktreeKey, u64)>),
+    /// Look for a Claude Code session in `path` that `claude --continue`
+    /// would pick up → [`Msg::ClaudeSession`].
+    FindClaudeSession { key: WorktreeKey, path: PathBuf },
     /// Start a detached headless Claude run in `path` (continuing session
     /// `resume` if given) → [`Msg::ClaudeStarted`], then [`Msg::ClaudeExited`]
     /// once the process ends.
@@ -71,7 +74,7 @@ pub enum Effect {
         key: WorktreeKey,
         path: PathBuf,
         prompt: String,
-        resume: Option<String>,
+        resume: Option<Resume>,
     },
     /// Stop the running Claude run of `key` → [`Msg::Claude`] with the state
     /// read back afterwards (errors → `Msg::OpResult { label: "stop Claude" }`).
@@ -161,6 +164,12 @@ pub enum Msg {
         key: WorktreeKey,
         epoch: u64,
         result: Result<Option<ClaudeRun>, String>,
+    },
+    /// Outcome of [`Effect::FindClaudeSession`]: whether `key`'s directory
+    /// has a Claude Code session to continue.
+    ClaudeSession {
+        key: WorktreeKey,
+        found: bool,
     },
     /// Outcome of [`Effect::StartClaude`].
     ClaudeStarted {

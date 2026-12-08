@@ -147,6 +147,10 @@ impl Harness {
                     .into_iter()
                     .map(|(key, epoch)| worker::load_claude(repo, key, epoch))
                     .collect(),
+                // The real lookup would read the developer's ~/.claude.
+                Effect::FindClaudeSession { key, .. } => {
+                    vec![Msg::ClaudeSession { key, found: false }]
+                }
                 // Synchronous like everything here: wait for the (fake)
                 // claude to exit, then report it like the runtime's waiter.
                 Effect::StartClaude {
@@ -159,7 +163,7 @@ impl Harness {
                     let req = StartRequest {
                         worktree: &path,
                         prompt: &prompt,
-                        resume: resume.as_deref(),
+                        resume: resume.as_ref(),
                         command: &command,
                         notify: None,
                         now: wt::timefmt::now(),

@@ -14,7 +14,7 @@ use crate::app::{
     App, BINDINGS, ClaudeField, ClaudeForm, ConfirmKind, Input, MergeForm, MetaField, MetaForm,
     Mode, NewField, NewForm, SwitchForm,
 };
-use crate::claude::{ClaudeRun, RunState};
+use crate::claude::{ClaudeRun, Resume, RunState};
 use crate::meta::WorkState;
 use crate::timefmt;
 
@@ -605,12 +605,12 @@ fn render_claude_form(
             placeholder: "what should Claude do in this worktree?".to_owned(),
         },
     ];
-    if form.session.is_some() {
+    if let Some(session) = &form.session {
         let focused = form.focus == ClaudeField::Session;
-        let choice = if form.continue_session {
-            "continue the last run's session"
-        } else {
-            "new session"
+        let choice = match session {
+            _ if !form.continue_session => "new session",
+            Resume::Id(_) => "continue the last run's session",
+            Resume::Latest => "continue the latest session here",
         };
         rows.push(Row::Value {
             label: "Session",
@@ -1324,6 +1324,12 @@ mod tests {
         let s = screen(&app, 100, 30);
         assert!(s.contains("◀ continue the last run's session ▶"), "{s}");
         assert!(s.contains("✗ type a prompt for Claude"), "{s}");
+
+        if let Mode::ClaudePrompt(form) = &mut app.mode {
+            form.session = Some(Resume::Latest);
+        }
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("◀ continue the latest session here ▶"), "{s}");
     }
 
     #[test]

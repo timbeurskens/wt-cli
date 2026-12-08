@@ -63,6 +63,7 @@ impl Worker {
                 | Effect::Prune
                 | Effect::SetLock { .. }
                 | Effect::LoadClaude(_)
+                | Effect::FindClaudeSession { .. }
                 | Effect::StartClaude { .. }
                 | Effect::StopClaude { .. }
                 | Effect::DismissClaude { .. }
@@ -107,6 +108,12 @@ impl Worker {
                     self.spawn_job(move |repo| load_claude(repo, key, epoch));
                 }
             }
+            Effect::FindClaudeSession { key, path } => {
+                self.spawn_job(move |_| Msg::ClaudeSession {
+                    key,
+                    found: claude::has_session(&path),
+                });
+            }
             Effect::StartClaude {
                 key,
                 path,
@@ -120,7 +127,7 @@ impl Worker {
                     let req = StartRequest {
                         worktree: &path,
                         prompt: &prompt,
-                        resume: resume.as_deref(),
+                        resume: resume.as_ref(),
                         command: &command,
                         notify: notify.as_deref(),
                         now: timefmt::now(),

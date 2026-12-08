@@ -229,7 +229,10 @@ a time; a new prompt replaces the record of the previous, finished run.
 - **Continue**: `C` opens Claude interactively on the run's session
   (`claude --resume <id>`), with `wt` suspended. For a quick follow-up
   without leaving `wt`, press `c` and pick *continue the last run's
-  session*.
+  session*. Without a `wt` run, `c` instead offers *continue the latest
+  session here* (`claude --continue`) when Claude Code has a session saved
+  for the worktree (under `$CLAUDE_CONFIG_DIR`, default `~/.claude`), e.g.
+  one you started yourself in a terminal there.
 - **Stop / dismiss**: `x` sends SIGTERM to a running Claude and everything
   it started (after confirmation). On a finished run, `x` deletes the
   record. Removing a worktree stops its run.

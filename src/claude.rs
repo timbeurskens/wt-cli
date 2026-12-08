@@ -120,7 +120,8 @@ pub struct ClaudeRun {
     pub started_at: i64,
     /// Process (group) id of the wrapper shell; `None` while starting.
     pub pid: Option<u32>,
-    /// Session continued by this run (`--resume`), if any.
+    /// Session continued by this run (`--resume <id>`), if any; `None` for
+    /// a run that continued the latest session (`--continue`).
     pub resumed: Option<String>,
     pub state: RunState,
     /// Exit status of claude, once recorded.
@@ -230,22 +231,66 @@ pub fn run_dir(common_dir: &Path, key: &WorktreeKey) -> PathBuf {
     }
 }
 
-/// argv of a headless run: `command` + optional `--resume <id>` + [`RUN_ARGS`].
-pub fn run_argv(command: &[String], resume: Option<&str>) -> Vec<String> {
+/// A Claude Code session to continue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resume {
+    /// A known session (`--resume <id>`), e.g. the previous run's.
+    Id(String),
+    /// The most recent session in the working directory (`--continue`),
+    /// whoever started it; see [`has_session`].
+    Latest,
+}
+
+/// argv of a headless run: `command` + optional resume flags + [`RUN_ARGS`].
+pub fn run_argv(command: &[String], resume: Option<&Resume>) -> Vec<String> {
     let mut argv = interactive_argv(command, resume);
     argv.extend(RUN_ARGS.iter().map(|s| (*s).to_owned()));
     argv
 }
 
 /// argv of an interactive session: `command` (see
-/// [`crate::config::Config::claude_argv`]) + optional `--resume <id>`.
-pub fn interactive_argv(command: &[String], resume: Option<&str>) -> Vec<String> {
+/// [`crate::config::Config::claude_argv`]) + `--resume <id>` or
+/// `--continue` per `resume`.
+pub fn interactive_argv(command: &[String], resume: Option<&Resume>) -> Vec<String> {
     let mut argv = command.to_vec();
-    if let Some(id) = resume {
-        argv.push("--resume".to_owned());
-        argv.push(id.to_owned());
+    match resume {
+        Some(Resume::Id(id)) => argv.extend(["--resume".to_owned(), id.clone()]),
+        Some(Resume::Latest) => argv.push("--continue".to_owned()),
+        None => {}
     }
     argv
+}
+
+/// Whether Claude Code has a saved session for `dir`, i.e. whether
+/// `claude --continue` there has something to continue. Started by `wt` or
+/// not, sessions are stored under `$CLAUDE_CONFIG_DIR` (default
+/// `~/.claude`).
+pub fn has_session(dir: &Path) -> bool {
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(
+        || PathBuf::from(shellexpand::tilde("~/.claude").as_ref()),
+        PathBuf::from,
+    );
+    has_session_in(&config_dir, dir)
+}
+
+/// [`has_session`] against an explicit Claude config directory. Claude Code
+/// keeps one `<session id>.jsonl` per session in `projects/<folder>`, the
+/// folder being the canonical path with every non-alphanumeric character
+/// replaced by `-`.
+fn has_session_in(config_dir: &Path, dir: &Path) -> bool {
+    // Claude names the folder after its real working directory, so
+    // symlinks (macOS `/tmp` → `/private/tmp`) must be resolved first.
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let folder: String = dir
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    fs::read_dir(config_dir.join("projects").join(folder)).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
+    })
 }
 
 // ------------------------------------------------------------------ read
@@ -522,8 +567,8 @@ pub struct StartRequest<'a> {
     /// Directory claude runs in.
     pub worktree: &'a Path,
     pub prompt: &'a str,
-    /// Session to continue (`--resume`), if any.
-    pub resume: Option<&'a str>,
+    /// Session to continue, if any.
+    pub resume: Option<&'a Resume>,
     /// Configured command (program + arguments), see [`run_argv`].
     pub command: &'a [String],
     /// Shell command to run when the run ends ([`NOTIFY_ENV`]), if any.
@@ -556,7 +601,10 @@ pub fn start(dir: &Path, req: &StartRequest<'_>) -> Result<(ClaudeRun, Child)> {
         started_at: req.now,
         pid: None,
         cwd: Some(req.worktree.to_path_buf()),
-        resumed: req.resume.map(str::to_owned),
+        resumed: match req.resume {
+            Some(Resume::Id(id)) => Some(id.clone()),
+            Some(Resume::Latest) | None => None,
+        },
     };
     write_record(dir, &record)?;
 
@@ -931,7 +979,7 @@ mod tests {
             "sonnet".to_owned(),
         ];
         assert_eq!(
-            run_argv(&cmd, Some("abc")),
+            run_argv(&cmd, Some(&Resume::Id("abc".into()))),
             [
                 "claude",
                 "--model",
@@ -945,6 +993,33 @@ mod tests {
             ]
         );
         assert_eq!(interactive_argv(&cmd[..1], None), ["claude"]);
+        assert_eq!(
+            interactive_argv(&cmd[..1], Some(&Resume::Latest)),
+            ["claude", "--continue"]
+        );
+    }
+
+    #[test]
+    fn has_session_looks_in_the_folder_claude_names_after_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let config = root.join("claude");
+        let worktree = root.join("repo.worktrees").join("feat_x");
+        fs::create_dir_all(&worktree).unwrap();
+        assert!(!has_session_in(&config, &worktree), "no projects dir");
+
+        let folder: String = worktree.to_string_lossy().replace(['/', '.', '_'], "-");
+        let project = config.join("projects").join(folder);
+        fs::create_dir_all(project.join("s-1").join("subagents")).unwrap();
+        fs::write(project.join("notes.txt"), "").unwrap();
+        assert!(!has_session_in(&config, &worktree), "no session file");
+
+        fs::write(project.join("s-1.jsonl"), "{}\n").unwrap();
+        assert!(has_session_in(&config, &worktree));
+        assert!(
+            !has_session_in(&config, &root.join("repo")),
+            "other directories have their own folder"
+        );
     }
 
     #[test]
@@ -1034,7 +1109,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s|%s|%s
             &StartRequest {
                 worktree: &worktree,
                 prompt: "do it",
-                resume: Some("old"),
+                resume: Some(&Resume::Id("old".into())),
                 command: &command,
                 notify: None,
                 now: 5,
