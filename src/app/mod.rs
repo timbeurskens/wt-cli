@@ -4421,7 +4421,7 @@ mod tests {
     fn push_starts_a_sync_and_refuses_without_remote_or_branch() {
         let mut app = git_app();
         app.has_remote = false;
-        assert_empty(&ch(&mut app, '^'));
+        assert_empty(&ch(&mut app, 'O'));
         assert!(
             toast_text(&app).contains("no remote to push to"),
             "{}",
@@ -4439,7 +4439,7 @@ mod tests {
             },
         );
         assert_eq!(
-            ch(&mut app, '^'),
+            ch(&mut app, 'O'),
             [Effect::Sync {
                 key: lkey("feat"),
                 path: lpath("feat"),
@@ -4447,7 +4447,7 @@ mod tests {
             }]
         );
         assert_eq!(app.busy.as_deref(), Some("Pushing feat…"));
-        assert_empty(&ch(&mut app, '^'));
+        assert_empty(&ch(&mut app, 'O'));
 
         app.handle_msg(Msg::Synced {
             key: lkey("feat"),
@@ -4462,7 +4462,7 @@ mod tests {
             .find(|w| w.info.key == lkey("feat"))
             .expect("feat listed");
         feat.info.branch = None;
-        assert_empty(&ch(&mut app, '^'));
+        assert_empty(&ch(&mut app, 'O'));
         assert!(
             toast_text(&app).contains("is detached"),
             "{}",

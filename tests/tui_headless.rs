@@ -594,7 +594,7 @@ fn ctrl_c_and_q_quit() {
 fn push_from_the_tui_publishes_the_branch() {
     let mut h = Harness::new();
     assert_eq!(h.selected_name().as_deref(), Some("main"));
-    h.key(KeyCode::Char('^'));
+    h.key(KeyCode::Char('O'));
     assert_contains(&h.render()[0], "no remote to push to");
 
     let origin = h.root.parent().unwrap().join("origin.git");
@@ -604,7 +604,7 @@ fn push_from_the_tui_publishes_the_branch() {
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
     h.app.has_remote = true;
-    h.key(KeyCode::Char('^'));
+    h.key(KeyCode::Char('O'));
     assert_contains(&h.render()[0], "main: published main to origin");
     assert_eq!(
         git(&h.root, &["rev-parse", "origin/main"]),

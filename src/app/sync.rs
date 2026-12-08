@@ -186,7 +186,7 @@ impl App {
 
     // ---------------------------------------------------------------- push
 
-    /// `^`: push the selected worktree's branch. Whether there is anything
+    /// `O`: push the selected worktree's branch. Whether there is anything
     /// to push is left to [`crate::sync`]: the snapshot may predate a commit.
     pub(super) fn push_selected(&mut self) -> Vec<Effect> {
         let Some((key, name, path, branch)) = self.sync_target() else {
