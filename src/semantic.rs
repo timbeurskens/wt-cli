@@ -315,18 +315,30 @@ pub fn summarize(changes: &[FileChange]) -> SemanticSummary {
             }
             continue;
         }
-        let kind = match change.change_type {
-            SemChange::Added => ChangeKind::Added,
-            SemChange::Modified => ChangeKind::Modified,
-            SemChange::Deleted => ChangeKind::Deleted,
-            SemChange::Moved => ChangeKind::Moved,
-            SemChange::Renamed => ChangeKind::Renamed,
-            SemChange::Reordered => ChangeKind::Reordered,
-        };
-        let from = match kind {
-            ChangeKind::Renamed => change.old_entity_name,
-            ChangeKind::Moved => change.old_file_path,
-            _ => None,
+        let (kind, from) = match change.change_type {
+            SemChange::Added => (ChangeKind::Added, None),
+            SemChange::Modified => (ChangeKind::Modified, None),
+            SemChange::Deleted => (ChangeKind::Deleted, None),
+            SemChange::Renamed => (ChangeKind::Renamed, change.old_entity_name.clone()),
+            SemChange::Reordered => (ChangeKind::Reordered, None),
+            SemChange::Moved => match change.old_file_path.clone() {
+                Some(old) if old != change.file_path => (ChangeKind::Moved, Some(old)),
+                // Within the file, sem calls an entity moved whenever its
+                // parent's id changed — e.g. once a second `impl App` block
+                // exists. What matters is whether its code changed…
+                _ if change.before_content != change.after_content => (ChangeKind::Modified, None),
+                // …or whether it really went to another parent.
+                _ => {
+                    let old_parent = change
+                        .old_parent_id
+                        .as_deref()
+                        .and_then(|id| id.rsplit("::").next());
+                    if old_parent == change.parent_name.as_deref() {
+                        continue;
+                    }
+                    (ChangeKind::Moved, old_parent.map(str::to_owned))
+                }
+            },
         };
         let old_lines = change.old_start_line.zip(change.old_end_line);
         summary.entities.push(EntityDiff {
@@ -433,6 +445,28 @@ mod tests {
                 moved: 0,
                 cosmetic: 1
             }
+        );
+    }
+
+    #[test]
+    fn a_second_impl_block_neither_hides_edits_nor_reports_untouched_methods() {
+        let before = "struct App;\n\nimpl App {\n    fn same(&self) -> u32 {\n        1\n    }\n\n    fn edited(&self) -> u32 {\n        2\n    }\n}\n";
+        let after = "struct App;\n\nimpl App {\n    fn added(&self) -> u32 {\n        0\n    }\n}\n\nimpl App {\n    fn same(&self) -> u32 {\n        1\n    }\n\n    fn edited(&self) -> u32 {\n        20\n    }\n}\n";
+        let s = summarize(&[change("src/app.rs", None, Some(before), Some(after))]);
+        let rows: Vec<_> = s
+            .entities
+            .iter()
+            .filter(|e| e.kind == "function")
+            .map(|e| (e.name.as_str(), e.change))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("added", ChangeKind::Added),
+                ("edited", ChangeKind::Modified)
+            ],
+            "{:#?}",
+            s.entities
         );
     }
 
