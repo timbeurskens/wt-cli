@@ -39,6 +39,8 @@ pub enum Action {
     SwitchBranch,
     /// `git pull` in the selected worktree.
     Pull,
+    /// Push the selected worktree's branch.
+    Push,
     /// Rebase the selected worktree's branch onto the base branch.
     Rebase,
     /// Run a Claude Code prompt headlessly in the selected worktree.
@@ -106,7 +108,7 @@ const GEN: &str = "General";
 /// | `p` | `TogglePin`, `l` `ToggleLock` |
 /// | `d`/`Delete` | `Remove`, `P` `Prune` |
 /// | `o` | `OpenEditor`, `t` `OpenShell`, `y` `CopyPath`, `u` `OpenLink` |
-/// | `b` | `SwitchBranch`, `U` `Pull`, `B` `Rebase` |
+/// | `b` | `SwitchBranch`, `U` `Pull`, `^` `Push`, `B` `Rebase` |
 /// | `c` | `RunClaude`, `C` `OpenClaude`, `x` `StopClaude` |
 /// | `R` | `Review`, `m` `MergeInto`, `M` `CleanMerged`, `a` `ApplyPrState` |
 /// | `r`/`F5` | `Refresh`, `S` `CycleSort`, `H` `ToggleHideDone` |
@@ -132,6 +134,7 @@ pub const BINDINGS: &[Binding] = &[
     bind("P", Action::Prune, "Prune stale worktrees", WT),
     bind("b", Action::SwitchBranch, "Switch / create branch", GIT),
     bind("U", Action::Pull, "Pull from upstream", GIT),
+    bind("^", Action::Push, "Push to the remote", GIT),
     bind("B", Action::Rebase, "Rebase onto the base branch", GIT),
     bind(
         "e",
@@ -229,6 +232,7 @@ fn plain_action(code: KeyCode) -> Option<Action> {
         KeyCode::Char('P') => Action::Prune,
         KeyCode::Char('b') => Action::SwitchBranch,
         KeyCode::Char('U') => Action::Pull,
+        KeyCode::Char('^') => Action::Push,
         KeyCode::Char('B') => Action::Rebase,
         KeyCode::Char('e') => Action::EditMeta,
         KeyCode::Char('N') => Action::EditNotes,
@@ -312,7 +316,7 @@ mod tests {
                 b.action
             );
         }
-        assert_eq!(seen.len(), 38, "every Action variant must be bound");
+        assert_eq!(seen.len(), 39, "every Action variant must be bound");
     }
 
     #[test]

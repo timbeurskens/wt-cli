@@ -1,5 +1,5 @@
-//! Git actions on the selected worktree: switch branches, pull, and rebase
-//! onto the base branch. Same rules as the rest of `App`: pure state
+//! Git actions on the selected worktree: switch branches, push, pull, and
+//! rebase onto the base branch. Same rules as the rest of `App`: pure state
 //! transitions that return effects; the git work happens in
 //! [`crate::sync`].
 
@@ -182,6 +182,25 @@ impl App {
             return Vec::new();
         }
         self.start_sync(key, path, SyncOp::Pull, format!("Pulling {name}…"))
+    }
+
+    // ---------------------------------------------------------------- push
+
+    /// `^`: push the selected worktree's branch. Whether there is anything
+    /// to push is left to [`crate::sync`]: the snapshot may predate a commit.
+    pub(super) fn push_selected(&mut self) -> Vec<Effect> {
+        let Some((key, name, path, branch)) = self.sync_target() else {
+            return Vec::new();
+        };
+        if branch.is_none() {
+            self.error(format!("{name} is detached — switch to a branch first (b)"));
+            return Vec::new();
+        }
+        if !self.has_remote {
+            self.error(format!("{name}: this repository has no remote to push to"));
+            return Vec::new();
+        }
+        self.start_sync(key, path, SyncOp::Push, format!("Pushing {name}…"))
     }
 
     // -------------------------------------------------------------- rebase

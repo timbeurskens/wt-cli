@@ -591,6 +591,28 @@ fn ctrl_c_and_q_quit() {
 }
 
 #[test]
+fn push_from_the_tui_publishes_the_branch() {
+    let mut h = Harness::new();
+    assert_eq!(h.selected_name().as_deref(), Some("main"));
+    h.key(KeyCode::Char('^'));
+    assert_contains(&h.render()[0], "no remote to push to");
+
+    let origin = h.root.parent().unwrap().join("origin.git");
+    git(&h.root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+    git(
+        &h.root,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    h.app.has_remote = true;
+    h.key(KeyCode::Char('^'));
+    assert_contains(&h.render()[0], "main: published main to origin");
+    assert_eq!(
+        git(&h.root, &["rev-parse", "origin/main"]),
+        git(&h.root, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
 fn switch_branch_and_rebase_from_the_tui() {
     let mut h = Harness::new();
     git(&h.root, &["branch", "topic"]);

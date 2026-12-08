@@ -795,6 +795,7 @@ impl App {
             Action::Prune => self.open_prune(),
             Action::SwitchBranch => self.open_switch(),
             Action::Pull => return self.pull_selected(),
+            Action::Push => return self.push_selected(),
             Action::Rebase => self.open_rebase(),
             Action::RunClaude => return self.open_claude_form(),
             Action::OpenClaude => return self.open_claude(),
@@ -4414,6 +4415,59 @@ mod tests {
         });
         assert_eq!(toast_text(&app), "pull in feat failed: boom");
         assert_eq!(toast_level(&app), Some(ToastLevel::Error));
+    }
+
+    #[test]
+    fn push_starts_a_sync_and_refuses_without_remote_or_branch() {
+        let mut app = git_app();
+        app.has_remote = false;
+        assert_empty(&ch(&mut app, '^'));
+        assert!(
+            toast_text(&app).contains("no remote to push to"),
+            "{}",
+            toast_text(&app)
+        );
+
+        app.has_remote = true;
+        // A stale snapshot saying nothing is ahead must not stop the push.
+        feat_status(
+            &mut app,
+            StatusSummary {
+                upstream: Some("origin/feat".into()),
+                ahead: Some(0),
+                ..StatusSummary::default()
+            },
+        );
+        assert_eq!(
+            ch(&mut app, '^'),
+            [Effect::Sync {
+                key: lkey("feat"),
+                path: lpath("feat"),
+                op: SyncOp::Push,
+            }]
+        );
+        assert_eq!(app.busy.as_deref(), Some("Pushing feat…"));
+        assert_empty(&ch(&mut app, '^'));
+
+        app.handle_msg(Msg::Synced {
+            key: lkey("feat"),
+            op: SyncOp::Push,
+            result: Ok("pushed 1 commit to origin/feat".into()),
+        });
+        assert_eq!(toast_text(&app), "feat: pushed 1 commit to origin/feat");
+
+        let feat = app
+            .worktrees
+            .iter_mut()
+            .find(|w| w.info.key == lkey("feat"))
+            .expect("feat listed");
+        feat.info.branch = None;
+        assert_empty(&ch(&mut app, '^'));
+        assert!(
+            toast_text(&app).contains("is detached"),
+            "{}",
+            toast_text(&app)
+        );
     }
 
     #[test]
