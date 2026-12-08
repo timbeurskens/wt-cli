@@ -317,6 +317,20 @@ impl App {
                 view.scroll = (view.scroll + REVIEW_PAGE).min(max);
             }
             KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(REVIEW_PAGE),
+            KeyCode::Char('}' | '{') => {
+                if let Load::Ready(diff) = &view.diff {
+                    let header = self.review_header_len(&view);
+                    let mut targets = diff.anchors.iter().map(|a| (header + a).min(max));
+                    let target = if key.code == KeyCode::Char('}') {
+                        targets.find(|&t| t > view.scroll)
+                    } else {
+                        targets.rev().find(|&t| t < view.scroll)
+                    };
+                    if let Some(target) = target {
+                        view.scroll = target;
+                    }
+                }
+            }
             KeyCode::Char('g') | KeyCode::Home => view.scroll = 0,
             KeyCode::Char('G') | KeyCode::End => view.scroll = max,
             KeyCode::Char('n' | ']') | KeyCode::Tab => return self.step_review(&view.key, true),

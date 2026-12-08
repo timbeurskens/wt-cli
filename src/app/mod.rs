@@ -3853,6 +3853,39 @@ mod tests {
     }
 
     #[test]
+    fn braces_jump_between_entity_hunks() {
+        let mut app = review_app();
+        ch(&mut app, 'R');
+        let key = view_key(&app).unwrap();
+        let path = match &app.mode {
+            Mode::Review(view) => view.path.clone(),
+            _ => panic!(),
+        };
+        let mut diff = crate::review::parse_patch(&"+x\n".repeat(40));
+        diff.anchors = vec![5, 20];
+        app.handle_msg(Msg::Diff {
+            key,
+            path,
+            result: Ok(diff),
+        });
+        let scroll = |app: &App| match &app.mode {
+            Mode::Review(view) => (view.scroll, app.review_header_len(view)),
+            _ => panic!(),
+        };
+        let h = scroll(&app).1;
+        ch(&mut app, '{');
+        assert_eq!(scroll(&app).0, 0, "nothing before the first anchor");
+        for expected in [h + 5, h + 20, h + 20] {
+            ch(&mut app, '}');
+            assert_eq!(scroll(&app).0, expected);
+        }
+        for expected in [h + 5, h + 5] {
+            ch(&mut app, '{');
+            assert_eq!(scroll(&app).0, expected);
+        }
+    }
+
+    #[test]
     fn review_queue_is_finished_runs_oldest_first() {
         let mut app = review_app();
         assert_eq!(app.review_queue(), vec![lkey("b"), lkey("a")]);

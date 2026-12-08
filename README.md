@@ -151,7 +151,8 @@ cancels; after an earlier run, `Tab` moves to the session choice, where
 `←` / `→` (or `Space`) switch between a new session and continuing the
 last one. In the merge dialog, `j` / `k` (or `1`–`9`) pick the target,
 `s` cycles the merge style and `Enter` merges. In the review view: `j` /
-`k`, `Space` / `PgDn`, `g` / `G` scroll; `n` / `p` (or `Tab`) move through
+`k`, `Space` / `PgDn`, `g` / `G` scroll; `{` / `}` jump to the previous /
+next changed function or type; `n` / `p` (or `Tab`) move through
 the queue; `a` accepts, `m` merges into a chosen worktree, `c` follows up,
 `C` opens the session, `o` opens the editor, `x` dismisses, `d` discards,
 `r` reloads and `Esc` closes.

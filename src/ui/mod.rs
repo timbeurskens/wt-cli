@@ -288,6 +288,7 @@ fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
         Mode::Review(_) => &[
             ("j/k", "scroll"),
             ("g/G", "top/end"),
+            ("{/}", "entity"),
             ("o", "editor"),
             ("C", "claude"),
             ("r", "reload"),

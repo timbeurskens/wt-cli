@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::compose::Writer;
 use crate::git::{CommitInfo, Repo};
-use crate::semantic::SemanticSummary;
+use crate::semantic::{ChangeKind, EntityDiff, SemanticSummary};
 use crate::{github, semantic, sync};
 
 /// Longest patch kept for display, in lines.
@@ -33,6 +33,8 @@ pub struct ReviewDiff {
     pub removed: usize,
     /// The same changes (untracked files included), entity by entity.
     pub semantic: SemanticSummary,
+    /// `patch` indices of the hunks where changed entities start, sorted.
+    pub anchors: Vec<usize>,
 }
 
 impl ReviewDiff {
@@ -69,6 +71,10 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
         "--no-ext-diff",
         "--no-textconv",
         "--find-renames",
+        // Whatever `diff.noprefix` / `diff.mnemonicPrefix` say: `anchors`
+        // reads file names from `--- a/` and `+++ b/`.
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
     ];
     if let Some(from) = &from {
         args.push(from);
@@ -103,7 +109,74 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
             ..SemanticSummary::default()
         }
     });
+    diff.anchors = anchors(&diff.patch, &diff.semantic.entities);
     Ok(diff)
+}
+
+/// For each entity whose logic changed (formatting-only edits are skipped),
+/// the index in `patch` of the first hunk header (`@@`) of its file that
+/// overlaps it — its new lines, or its old lines once deleted. Sorted,
+/// without duplicates.
+pub fn anchors(patch: &[String], entities: &[EntityDiff]) -> Vec<usize> {
+    struct Hunk<'a> {
+        file: &'a str,
+        index: usize,
+        old: (usize, usize),
+        new: (usize, usize),
+    }
+    let overlaps = |(start, count): (usize, usize), (a, b): (usize, usize)| {
+        start <= b && a < start + count.max(1)
+    };
+    let mut hunks = Vec::new();
+    let mut file = "";
+    // File names only come from the header lines before a file's first hunk:
+    // a removed line can look like `--- a/…` too.
+    let mut in_header = false;
+    for (index, line) in patch.iter().enumerate() {
+        if line.starts_with("diff --git ") {
+            in_header = true;
+        } else if let Some(path) = line.strip_prefix("--- a/").filter(|_| in_header) {
+            file = path;
+        } else if let Some(path) = line.strip_prefix("+++ b/").filter(|_| in_header) {
+            file = path;
+        } else if let Some((old, new)) = hunk_ranges(line) {
+            in_header = false;
+            hunks.push(Hunk {
+                file,
+                index,
+                old,
+                new,
+            });
+        }
+    }
+    let mut out: Vec<usize> = entities
+        .iter()
+        .filter(|e| !e.cosmetic)
+        .filter_map(|e| {
+            let deleted = e.change == ChangeKind::Deleted;
+            let range = if deleted { e.old_lines? } else { e.lines? };
+            hunks
+                .iter()
+                .find(|h| h.file == e.file && overlaps(if deleted { h.old } else { h.new }, range))
+                .map(|h| h.index)
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// `(start, count)` of the old and new side of a `@@ -a,b +c,d @@` line.
+fn hunk_ranges(line: &str) -> Option<((usize, usize), (usize, usize))> {
+    let ranges = line.strip_prefix("@@ -")?.split(" @@").next()?;
+    let (old, new) = ranges.split_once(" +")?;
+    let range = |r: &str| -> Option<(usize, usize)> {
+        match r.split_once(',') {
+            Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+            None => Some((r.parse().ok()?, 1)),
+        }
+    };
+    Some((range(old)?, range(new)?))
 }
 
 /// Split a unified diff into lines and count files and +/- lines.
@@ -455,6 +528,87 @@ diff --git a/b.rs b/b.rs
             "{err}"
         );
         assert!(!repo.status(&root).unwrap().is_clean(), "nothing committed");
+    }
+
+    #[test]
+    fn anchors_point_at_the_hunk_of_each_logic_change() {
+        let patch = parse_patch(
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+             @@ -1,3 +1,3 @@\n-x\n+y\n@@ -9,3 +9,3 @@\n-x\n+y\n\
+             diff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ /dev/null\n\
+             @@ -1,3 +0,0 @@\n-z\n",
+        )
+        .patch;
+        let entity = |file: &str, name: &str, change, cosmetic, lines, old_lines| EntityDiff {
+            file: file.into(),
+            kind: "function".into(),
+            name: name.into(),
+            change,
+            from: None,
+            cosmetic,
+            lines,
+            old_lines,
+        };
+        let entities = [
+            entity(
+                "src/a.rs",
+                "keep",
+                ChangeKind::Modified,
+                false,
+                Some((1, 3)),
+                Some((1, 3)),
+            ),
+            entity(
+                "src/a.rs",
+                "tidy",
+                ChangeKind::Modified,
+                true,
+                Some((5, 7)),
+                Some((5, 7)),
+            ),
+            entity(
+                "src/a.rs",
+                "fresh",
+                ChangeKind::Added,
+                false,
+                Some((9, 11)),
+                None,
+            ),
+            entity(
+                "src/b.rs",
+                "legacy",
+                ChangeKind::Deleted,
+                false,
+                None,
+                Some((1, 3)),
+            ),
+            entity(
+                "src/new.rs",
+                "untracked",
+                ChangeKind::Added,
+                false,
+                Some((1, 3)),
+                None,
+            ),
+        ];
+        assert_eq!(anchors(&patch, &entities), [3, 6, 12]);
+    }
+
+    #[test]
+    fn anchors_survive_custom_diff_prefixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "diff.mnemonicPrefix", "true"]);
+        std::fs::write(root.join("a.rs"), "fn keep() -> u32 {\n    1\n}\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("a.rs"), "fn keep() -> u32 {\n    2\n}\n").unwrap();
+        let repo = Repo::discover(&root).unwrap();
+
+        let d = load(&repo, &root, None).unwrap();
+        let hunk = d.patch.iter().position(|l| l.starts_with("@@")).unwrap();
+        assert_eq!(d.anchors, [hunk], "{:?}", d.patch);
     }
 
     #[test]
