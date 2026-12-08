@@ -7,7 +7,8 @@ use std::path::Path;
 
 use crate::compose::Writer;
 use crate::git::{CommitInfo, Repo};
-use crate::{github, sync};
+use crate::semantic::SemanticSummary;
+use crate::{github, semantic, sync};
 
 /// Longest patch kept for display, in lines.
 pub const MAX_DIFF_LINES: usize = 20_000;
@@ -30,6 +31,8 @@ pub struct ReviewDiff {
     pub files: usize,
     pub added: usize,
     pub removed: usize,
+    /// The same changes (untracked files included), entity by entity.
+    pub semantic: SemanticSummary,
 }
 
 impl ReviewDiff {
@@ -93,6 +96,13 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
         .filter(|f| !f.is_empty())
         .map(str::to_owned)
         .collect();
+    // A summary that cannot be made never costs the review its line diff.
+    diff.semantic = semantic::load(&git, from.as_deref(), &diff.untracked).unwrap_or_else(|e| {
+        SemanticSummary {
+            skipped: vec![format!("semantic diff unavailable: {e}")],
+            ..SemanticSummary::default()
+        }
+    });
     Ok(diff)
 }
 
@@ -471,6 +481,11 @@ diff --git a/b.rs b/b.rs
         assert_eq!(d.untracked, ["new.txt"]);
         assert_eq!((d.files, d.added, d.removed), (2, 2, 1));
         assert!(!d.is_empty());
+        assert!(
+            d.semantic.regions.iter().any(|r| r.file == "a.txt"),
+            "{:?}",
+            d.semantic
+        );
 
         let d = load(&repo, &root, None).unwrap();
         assert_eq!(d.base, "HEAD");

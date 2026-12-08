@@ -6,12 +6,15 @@
 
 use std::sync::LazyLock;
 
-use sem_core::git::types::FileChange;
+use rayon::prelude::*;
+use sem_core::git::types::{FileChange, FileStatus};
 use sem_core::model::change::ChangeType as SemChange;
 use sem_core::parser::differ::compute_semantic_diff;
 use sem_core::parser::plugins::create_default_registry;
 use sem_core::parser::registry::ParserRegistry;
 use serde::Serialize;
+
+use crate::git::Git;
 
 /// How an entity changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -122,6 +125,135 @@ impl EntityDiff {
     }
 }
 
+/// At most this many files are analysed per summary.
+pub const MAX_FILES: usize = 200;
+/// Larger files (either version) are not analysed.
+pub const MAX_FILE_BYTES: usize = 512 * 1024;
+
+/// Entity-level diff of the worktree `git` points at: `from` (a commit) →
+/// working tree, plus the `untracked` files as added. Without `from` there
+/// is nothing to compare against and the summary is empty.
+pub fn load(git: &Git, from: Option<&str>, untracked: &[String]) -> crate::Result<SemanticSummary> {
+    let Some(from) = from else {
+        return Ok(SemanticSummary::default());
+    };
+    let listing = git.run([
+        "diff",
+        "--name-status",
+        "-z",
+        "--find-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        from,
+        "--",
+    ])?;
+    let mut files = parse_name_status(&listing);
+    files.extend(
+        untracked
+            .iter()
+            .map(|path| (FileStatus::Added, None, path.clone())),
+    );
+    let more = files.len().saturating_sub(MAX_FILES);
+    files.truncate(MAX_FILES);
+
+    let read: Vec<Result<FileChange, String>> = files
+        .into_par_iter()
+        .map(|(status, old, path)| read_change(git, from, status, old, path))
+        .collect();
+    let mut changes = Vec::new();
+    let mut skipped = Vec::new();
+    for change in read {
+        match change {
+            Ok(change) => changes.push(change),
+            Err(note) => skipped.push(note),
+        }
+    }
+    if more > 0 {
+        skipped.push(format!("{more} more files not analysed"));
+    }
+    let mut summary = summarize(&changes);
+    summary.skipped = skipped;
+    Ok(summary)
+}
+
+/// `(status, old path, path)` from `git diff --name-status -z`.
+fn parse_name_status(listing: &str) -> Vec<(FileStatus, Option<String>, String)> {
+    let mut fields = listing.split('\0').filter(|f| !f.is_empty());
+    let mut files = Vec::new();
+    while let Some(status) = fields.next() {
+        let entry = match status.as_bytes().first() {
+            Some(b'R') => fields
+                .next()
+                .zip(fields.next())
+                .map(|(old, new)| (FileStatus::Renamed, Some(old.to_owned()), new.to_owned())),
+            // A copy leaves its source alone: the copy is new.
+            Some(b'C') => fields
+                .nth(1)
+                .map(|new| (FileStatus::Added, None, new.to_owned())),
+            Some(b'A') => fields
+                .next()
+                .map(|p| (FileStatus::Added, None, p.to_owned())),
+            Some(b'D') => fields
+                .next()
+                .map(|p| (FileStatus::Deleted, None, p.to_owned())),
+            _ => fields
+                .next()
+                .map(|p| (FileStatus::Modified, None, p.to_owned())),
+        };
+        files.extend(entry);
+    }
+    files
+}
+
+/// Both versions of one file, or why it is not analysed.
+fn read_change(
+    git: &Git,
+    from: &str,
+    status: FileStatus,
+    old: Option<String>,
+    path: String,
+) -> Result<FileChange, String> {
+    let before = if status == FileStatus::Added {
+        None
+    } else {
+        let spec = format!("{from}:{}", old.as_deref().unwrap_or(&path));
+        let text = git
+            .run(["cat-file", "blob", &spec])
+            .map_err(|e| format!("{path} ({e})"))?;
+        if text.len() > MAX_FILE_BYTES {
+            return Err(format!("{path} (too large)"));
+        }
+        // Git::run decodes lossily: a replacement character means binary.
+        if text.contains(['\0', '\u{FFFD}']) {
+            return Err(format!("{path} (binary)"));
+        }
+        Some(text)
+    };
+    let after = if status == FileStatus::Deleted {
+        None
+    } else {
+        let full = git.dir().join(&path);
+        if !std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()) {
+            return Err(format!("{path} (not a file)"));
+        }
+        let bytes = std::fs::read(&full).map_err(|e| format!("{path} ({e})"))?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(format!("{path} (too large)"));
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) if !text.contains('\0') => Some(text),
+            _ => return Err(format!("{path} (binary)")),
+        }
+    };
+    Ok(FileChange {
+        file_path: path,
+        status,
+        old_file_path: old,
+        before_content: before,
+        after_content: after,
+    })
+}
+
 /// sem's parsers; building them is not free, and they are `Sync`.
 static REGISTRY: LazyLock<ParserRegistry> = LazyLock::new(create_default_registry);
 
@@ -183,10 +315,10 @@ pub fn summarize(changes: &[FileChange]) -> SemanticSummary {
 #[cfg(test)]
 mod tests {
     use std::fmt::Write;
-
-    use sem_core::git::types::FileStatus;
+    use std::path::PathBuf;
 
     use super::*;
+    use crate::testutil::git;
 
     fn change(
         path: &str,
@@ -308,6 +440,87 @@ mod tests {
         );
         assert!(!s.is_empty());
         assert!(SemanticSummary::default().is_empty());
+    }
+
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        git(&root, &["init", "-q"]);
+        (tmp, root)
+    }
+
+    #[test]
+    fn load_covers_committed_uncommitted_renamed_untracked_and_binary_files() {
+        let (_tmp, root) = repo();
+        let keep = |n: u32| format!("fn keep() -> u32 {{\n    {n}\n}}\n");
+        let gone = "\nfn gone() -> u32 {\n    3\n}\n";
+        std::fs::write(root.join("src/lib.rs"), keep(1) + gone).unwrap();
+        std::fs::write(root.join("src/from.rs"), "fn same() -> i32 {\n    7\n}\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        git(&root, &["checkout", "-q", "-b", "feat"]);
+        std::fs::write(root.join("src/lib.rs"), keep(2) + gone).unwrap();
+        git(&root, &["mv", "src/from.rs", "src/to.rs"]);
+        git(&root, &["commit", "-q", "-am", "work"]);
+        std::fs::write(root.join("src/lib.rs"), keep(2)).unwrap();
+        std::fs::write(
+            root.join("src/new.rs"),
+            "pub struct Token {\n    pub value: String,\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("logo.png"), [0x89, b'P', b'N', b'G', 0, 1]).unwrap();
+
+        let mb = git(&root, &["merge-base", "main", "HEAD"]);
+        let s = load(
+            &Git::new(&root),
+            Some(mb.trim()),
+            &["logo.png".into(), "src/new.rs".into()],
+        )
+        .unwrap();
+        let rows: Vec<_> = s
+            .entities
+            .iter()
+            .map(|e| (e.file.as_str(), e.name.as_str(), e.change))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("src/lib.rs", "keep", ChangeKind::Modified),
+                ("src/lib.rs", "gone", ChangeKind::Deleted),
+                ("src/new.rs", "Token", ChangeKind::Added),
+                ("src/to.rs", "same", ChangeKind::Moved),
+            ]
+        );
+        assert_eq!(s.skipped, ["logo.png (binary)"]);
+    }
+
+    #[test]
+    fn without_a_base_the_summary_is_empty() {
+        let (_tmp, root) = repo();
+        std::fs::write(root.join("src/a.py"), "def f():\n    pass\n").unwrap();
+        assert_eq!(
+            load(&Git::new(&root), None, &["src/a.py".into()]).unwrap(),
+            SemanticSummary::default()
+        );
+    }
+
+    #[test]
+    fn files_over_the_cap_are_noted_not_analysed() {
+        let (_tmp, root) = repo();
+        std::fs::write(root.join("README.md"), "# r\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        let untracked: Vec<String> = (0..MAX_FILES + 5)
+            .map(|i| {
+                let name = format!("f{i:03}.py");
+                std::fs::write(root.join(&name), "def f():\n    pass\n").unwrap();
+                name
+            })
+            .collect();
+        let s = load(&Git::new(&root), Some("HEAD"), &untracked).unwrap();
+        assert_eq!(s.entities.len(), MAX_FILES);
+        assert_eq!(s.skipped, ["5 more files not analysed"]);
     }
 
     #[test]
