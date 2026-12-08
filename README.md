@@ -177,6 +177,7 @@ purpose as well.
 | `wt rm <query> [--force] [--delete-branch]` (alias `remove`) | Remove a worktree and its metadata (never the main worktree). |
 | `wt prune` | `git worktree prune`, then drop metadata of worktrees that no longer exist. |
 | `wt merge [<query>] [--into <query>] [--style merge\|ff\|squash] [--commit] [-m/--message <msg>]` | Merge a worktree's branch (default: the current one) into another worktree (default: the one with the base branch, else the main worktree). `--commit` commits uncommitted changes first. Marks the worktree `done`. |
+| `wt push [<query>]` | Push a worktree's branch (default: the current one): publishes it when the remote does not have it yet, pushes to the fork it tracks, forces with a lease after a rebase. Never commits or opens a pull request. |
 | `wt clean [-n/--dry-run]` | Remove merged worktrees with their branches: PR merged on GitHub, or merged by `wt merge` — and unchanged since. |
 | `wt init <zsh\|bash\|fish>` | Print the shell integration. |
 | `wt completions <shell>` | Print shell completions. |

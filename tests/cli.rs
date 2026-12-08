@@ -447,6 +447,37 @@ impl Fixture {
 }
 
 #[test]
+fn push_without_remote_fails() {
+    let fx = Fixture::new();
+    let err = fx.fails(&["push"]);
+    assert!(err.contains("no remote to push to"), "{err}");
+}
+
+#[test]
+fn push_publishes_the_named_worktree() {
+    let fx = Fixture::new().with_identity();
+    let origin = fx.base.join("origin.git");
+    let origin = origin.to_str().unwrap();
+    fx.git(&["init", "-q", "--bare", origin]);
+    fx.git(&["remote", "add", "origin", origin]);
+    fx.ok(&["new", "feat/p"]);
+    let wt = fx.worktree_path("feat-p");
+    fs::write(wt.join("p.txt"), "p\n").unwrap();
+    fx.git_in(&wt, &["add", "."]);
+    fx.git_in(&wt, &["commit", "-q", "-m", "p"]);
+
+    let out = fx.ok(&["push", "feat/p"]);
+    assert!(out.contains("feat/p: published feat/p to origin"), "{out}");
+    assert_eq!(
+        fx.git_in(&wt, &["rev-parse", "origin/feat/p"]),
+        fx.git_in(&wt, &["rev-parse", "HEAD"])
+    );
+    let out = fx.wt_in(&wt, &["push"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("already up to date"), "{stdout}");
+}
+
+#[test]
 fn merge_then_clean_in_a_local_only_repo() {
     let fx = Fixture::new().with_identity();
     fx.ok(&["new", "feat/x", "--purpose", "Add the feature"]);
