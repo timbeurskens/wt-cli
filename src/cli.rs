@@ -956,8 +956,7 @@ fn render_show(
             let upstream = st
                 .upstream
                 .as_deref()
-                .map(|u| format!(" ({u} {})", sync_summary(st)))
-                .unwrap_or_default();
+                .map_or_default(|u| format!(" ({u} {})", sync_summary(st)));
             format!("{}{upstream}", change_summary(st))
         }
         Some(Err(err)) => format!("unavailable: {err}"),

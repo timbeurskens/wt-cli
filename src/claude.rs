@@ -388,8 +388,7 @@ fn read_tail(path: &Path, max: u64) -> io::Result<String> {
     }
     Ok(text
         .split_once('\n')
-        .map(|(_, rest)| rest.to_owned())
-        .unwrap_or_default())
+        .map_or_default(|(_, rest)| rest.to_owned()))
 }
 
 /// Facts gathered from the stream-json events.

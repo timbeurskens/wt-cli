@@ -331,9 +331,7 @@ impl App {
         // Each mode handler owns the mode value and puts back whatever mode
         // should follow (Normal unless it re-assigns `self.mode`).
         let mut effects = match std::mem::take(&mut self.mode) {
-            Mode::Normal => keymap::action_for(key)
-                .map(|a| self.perform(a))
-                .unwrap_or_default(),
+            Mode::Normal => keymap::action_for(key).map_or_default(|a| self.perform(a)),
             Mode::Filter => {
                 self.key_filter(key);
                 Vec::new()
@@ -1114,10 +1112,12 @@ impl App {
     /// Offer to continue the latest session if the form that asked is still
     /// open and has nothing better to offer.
     fn apply_claude_session(&mut self, key: &WorktreeKey, found: bool) {
-        if let Mode::ClaudePrompt(form) = &mut self.mode {
-            if found && form.key == *key && form.session.is_none() {
-                form.session = Some(Resume::Latest);
-            }
+        if let Mode::ClaudePrompt(form) = &mut self.mode
+            && found
+            && form.key == *key
+            && form.session.is_none()
+        {
+            form.session = Some(Resume::Latest);
         }
     }
 
@@ -1732,7 +1732,7 @@ impl App {
             && self.busy.is_none()
             && now.saturating_sub(self.last_refresh) >= i64::try_from(interval).unwrap_or(i64::MAX);
         let mut effects = if due { self.refresh(false) } else { Vec::new() };
-        if self.tick % CLAUDE_POLL_TICKS == 0 {
+        if self.tick.is_multiple_of(CLAUDE_POLL_TICKS) {
             let mut running: Vec<WorktreeKey> = self
                 .claude
                 .iter()
@@ -1988,10 +1988,7 @@ mod tests {
     }
 
     fn toast_text(app: &App) -> String {
-        app.toast
-            .as_ref()
-            .map(|t| t.text.clone())
-            .unwrap_or_default()
+        app.toast.as_ref().map_or_default(|t| t.text.clone())
     }
 
     fn toast_level(app: &App) -> Option<ToastLevel> {

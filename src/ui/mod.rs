@@ -1149,8 +1149,7 @@ mod tests {
         assert_eq!(pos.y, 0);
         let col = header
             .find("/ log")
-            .map(|b| header[..b].chars().count())
-            .unwrap_or_default();
+            .map_or_default(|b| header[..b].chars().count());
         assert_eq!(usize::from(pos.x), col + 2 + 3, "cursor after 'log'");
     }
 

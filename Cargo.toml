@@ -2,7 +2,7 @@
 name = "wt-cli"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 description = "A terminal UI for managing git worktrees together with their purpose and status"
 readme = "README.md"
 repository = "https://github.com/timbeurskens/wt-cli"

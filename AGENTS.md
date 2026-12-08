@@ -127,7 +127,7 @@ model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs, fsutil.rs   leaf utilities
 
 ## Conventions
 
-- Edition 2024, MSRV 1.85 — do not use newer language or std features.
+- Edition 2024, MSRV 1.100 — do not use newer language or std features.
 - `unsafe` is forbidden; public types derive or implement `Debug`.
 - Metadata files are written atomically (temp file + rename) via the
   existing store code; do not write them directly.

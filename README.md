@@ -60,7 +60,7 @@ key hints at the bottom.
 cargo install --path .
 ```
 
-Requires `git` ≥ 2.36 on `PATH` and Rust ≥ 1.85 to build.
+Requires `git` ≥ 2.36 on `PATH` and Rust ≥ 1.100 to build.
 
 ### Shell integration
 
