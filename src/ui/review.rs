@@ -24,6 +24,10 @@ pub struct ReviewPanes {
     pub summary: Rect,
     /// Inner area of the diff pane in the last frame.
     pub diff: Rect,
+    /// First line the diff pane showed in the last frame, and the largest
+    /// value that still fills it (the wheel scrolls between the two).
+    pub diff_scroll: usize,
+    pub diff_max: usize,
     /// First visible line of the summary pane.
     pub offset: usize,
     /// Line of the summary pane that holds the first change-summary row.
@@ -47,7 +51,6 @@ impl ReviewPanes {
         let at = Position::new(event.column, event.row);
         let in_summary = self.summary.contains(at);
         let in_diff = self.diff.contains(at);
-        let notch = isize::try_from(WHEEL_LINES).unwrap_or(isize::MAX);
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) if in_summary => {
                 let line = self.offset + usize::from(event.row - self.summary.y);
@@ -62,8 +65,12 @@ impl ReviewPanes {
                 self.offset = self.offset.saturating_sub(WHEEL_LINES);
                 None
             }
-            MouseEventKind::ScrollDown if in_diff => Some(ReviewMouse::ScrollDiff(notch)),
-            MouseEventKind::ScrollUp if in_diff => Some(ReviewMouse::ScrollDiff(-notch)),
+            MouseEventKind::ScrollDown if in_diff => Some(ReviewMouse::ScrollDiffTo(
+                (self.diff_scroll + WHEEL_LINES).min(self.diff_max),
+            )),
+            MouseEventKind::ScrollUp if in_diff => Some(ReviewMouse::ScrollDiffTo(
+                self.diff_scroll.saturating_sub(WHEEL_LINES),
+            )),
             _ => None,
         }
     }
@@ -180,6 +187,7 @@ fn render_diff(
     let inner = block.inner(area);
     panes.diff = inner;
     let visible = usize::from(inner.height);
+    let (mut scroll, mut max) = (0, 0);
     let shown: Vec<Line> = match (diff, &view.excerpt) {
         (Some(diff), Some(excerpt)) if excerpt.ranges.is_empty() => {
             let note = if diff.truncated {
@@ -190,7 +198,8 @@ fn render_diff(
             vec![Line::styled(note, theme::dim())]
         }
         (Some(diff), Some(excerpt)) => {
-            let scroll = view.scroll.min(excerpt.lines.saturating_sub(visible));
+            max = excerpt.lines.saturating_sub(visible);
+            scroll = view.scroll.min(max);
             excerpt
                 .ranges
                 .iter()
@@ -208,7 +217,8 @@ fn render_diff(
                 )
             });
             let total = diff.patch.len() + usize::from(trailer.is_some());
-            let scroll = view.scroll.min(total.saturating_sub(visible));
+            max = total.saturating_sub(visible);
+            scroll = view.scroll.min(max);
             diff.patch
                 .get(scroll..)
                 .unwrap_or_default()
@@ -220,6 +230,8 @@ fn render_diff(
         }
         (None, _) => Vec::new(),
     };
+    panes.diff_scroll = scroll;
+    panes.diff_max = max;
     frame.render_widget(Paragraph::new(shown).block(block), area);
 }
 

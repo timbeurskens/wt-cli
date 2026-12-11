@@ -100,8 +100,8 @@ impl ReviewView {
 pub enum ReviewMouse {
     /// Select this change-summary row.
     Select(usize),
-    /// Scroll the diff pane by this many lines.
-    ScrollDiff(isize),
+    /// Scroll the diff pane to this line.
+    ScrollDiffTo(usize),
 }
 
 impl App {
@@ -121,9 +121,7 @@ impl App {
             match action {
                 ReviewMouse::Select(row) if row < view.rows().len() => view.select(Some(row)),
                 ReviewMouse::Select(_) => {}
-                ReviewMouse::ScrollDiff(lines) => {
-                    view.scroll = view.scroll.saturating_add_signed(lines).min(max);
-                }
+                ReviewMouse::ScrollDiffTo(line) => view.scroll = line.min(max),
             }
         }
         Vec::new()

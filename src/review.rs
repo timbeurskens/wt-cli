@@ -96,7 +96,10 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
         _ => ("(no commits)".to_owned(), None),
     };
 
+    // Non-ASCII names come out as they are instead of octal-quoted.
     let mut args = vec![
+        "-c",
+        "core.quotePath=false",
         "diff",
         "--no-color",
         "--no-ext-diff",
@@ -138,6 +141,8 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
             // Exit status 1 means "differs"; a file git cannot read is left out.
             git.run_accepting(
                 [
+                    "-c",
+                    "core.quotePath=false",
                     "diff",
                     "--no-index",
                     "--no-color",
@@ -229,6 +234,76 @@ pub fn excerpt(diff: &ReviewDiff, row: SummaryRow) -> Excerpt {
     }
 }
 
+/// Both paths of a `diff --git a/x b/y` line (after `diff --git `). Unquoted
+/// names with spaces are ambiguous here; the `---`/`+++` lines override it.
+fn git_line_paths(paths: &str) -> (String, String) {
+    if paths.starts_with('"') {
+        let (old, rest) = unquote(paths);
+        let new = rest.trim_start().strip_prefix('"').map_or_else(
+            || rest.trim_start().to_owned(),
+            |_| unquote(rest.trim_start()).0,
+        );
+        let strip =
+            |p: String, prefix: &str| p.strip_prefix(prefix).map_or(p.clone(), str::to_owned);
+        return (strip(old, "a/"), strip(new, "b/"));
+    }
+    let paths = paths.strip_prefix("a/").unwrap_or(paths);
+    let (old, new) = paths.rsplit_once(" b/").unwrap_or((paths, paths));
+    (old.to_owned(), new.to_owned())
+}
+
+/// The path of a `---`/`+++` line (after `--- `), without `prefix`; `None`
+/// for `/dev/null`. Git ends a name that has a space with a tab, and quotes
+/// names with unusual characters.
+fn header_path(text: &str, prefix: &str) -> Option<String> {
+    let path = if text.starts_with('"') {
+        unquote(text).0
+    } else {
+        text.strip_suffix('\t').unwrap_or(text).to_owned()
+    };
+    path.strip_prefix(prefix).map(str::to_owned)
+}
+
+/// A C-style quoted name as git writes it (`"caf\303\251"`), decoded, and
+/// the text after the closing quote.
+fn unquote(text: &str) -> (String, &str) {
+    let mut bytes = Vec::new();
+    let mut chars = text.char_indices().skip(1);
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return (String::from_utf8_lossy(&bytes).into_owned(), &text[i + 1..]),
+            '\\' => match chars.next().map(|(_, c)| c) {
+                Some('n') => bytes.push(b'\n'),
+                Some('t') => bytes.push(b'\t'),
+                Some('r') => bytes.push(b'\r'),
+                Some('a') => bytes.push(0x07),
+                Some('b') => bytes.push(0x08),
+                Some('f') => bytes.push(0x0c),
+                Some('v') => bytes.push(0x0b),
+                Some(d @ '0'..='7') => {
+                    let mut value = d.to_digit(8).unwrap_or(0);
+                    for _ in 0..2 {
+                        if let Some((_, d)) = chars.next() {
+                            value = value * 8 + d.to_digit(8).unwrap_or(0);
+                        }
+                    }
+                    bytes.push(u8::try_from(value).unwrap_or(b'?'));
+                }
+                Some(other) => {
+                    let mut buf = [0; 4];
+                    bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                }
+                None => {}
+            },
+            other => {
+                let mut buf = [0; 4];
+                bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    (String::from_utf8_lossy(&bytes).into_owned(), "")
+}
+
 /// `(start, count)` of the old and new side of a `@@ -a,b +c,d @@` line.
 fn hunk_ranges(line: &str) -> Option<((usize, usize), (usize, usize))> {
     let ranges = line.strip_prefix("@@ -")?.split(" @@").next()?;
@@ -270,15 +345,14 @@ fn sections(patch: &[String]) -> Vec<PatchFile> {
     // removed line can look like `--- a/…` too.
     let mut in_header = false;
     for (index, line) in patch.iter().enumerate() {
-        if let Some(paths) = line.strip_prefix("diff --git a/") {
-            // Spaces make this ambiguous; `---`/`+++` below override it.
-            let (old, new) = paths.rsplit_once(" b/").unwrap_or((paths, paths));
+        if let Some(paths) = line.strip_prefix("diff --git ") {
+            let (old, new) = git_line_paths(paths);
             if let Some(last) = out.last_mut() {
                 last.lines.end = index;
             }
             out.push(PatchFile {
-                old_path: old.to_owned(),
-                path: new.to_owned(),
+                old_path: old,
+                path: new,
                 lines: index..index + 1,
                 hunks: Vec::new(),
             });
@@ -288,10 +362,14 @@ fn sections(patch: &[String]) -> Vec<PatchFile> {
         let Some(file) = out.last_mut() else {
             continue;
         };
-        if let Some(path) = line.strip_prefix("--- a/").filter(|_| in_header) {
-            path.clone_into(&mut file.old_path);
-        } else if let Some(path) = line.strip_prefix("+++ b/").filter(|_| in_header) {
-            path.clone_into(&mut file.path);
+        if let Some(path) = line.strip_prefix("--- ").filter(|_| in_header) {
+            if let Some(path) = header_path(path, "a/") {
+                file.old_path = path;
+            }
+        } else if let Some(path) = line.strip_prefix("+++ ").filter(|_| in_header) {
+            if let Some(path) = header_path(path, "b/") {
+                file.path = path;
+            }
         } else if let Some((old, new)) = hunk_ranges(line) {
             in_header = false;
             if let Some(hunk) = file.hunks.last_mut() {
@@ -802,6 +880,34 @@ Binary files a/my logo.png and b/my logo.png differ
     }
 
     #[test]
+    fn sections_drop_the_tab_git_adds_after_paths_with_spaces() {
+        let d = parse_patch(
+            "diff --git a/my file.txt b/my file.txt\n--- a/my file.txt\t\n+++ b/my file.txt\t\n\
+             @@ -1 +1 @@\n-x\n+y\n",
+        );
+        assert_eq!(
+            (d.sections[0].old_path.as_str(), d.sections[0].path.as_str()),
+            ("my file.txt", "my file.txt")
+        );
+    }
+
+    #[test]
+    fn quoted_paths_start_their_own_section() {
+        let quoted = r#""a/caf\303\251 \"q\".rs" "b/caf\303\251 \"q\".rs""#;
+        let (old, new) = quoted.split_once(' ').unwrap();
+        let d = parse_patch(&format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n\
+             diff --git {quoted}\n--- {old}\n+++ {new}\n@@ -1 +1 @@\n-x\n+y\n"
+        ));
+        let sections: Vec<_> = d
+            .sections
+            .iter()
+            .map(|s| (s.path.as_str(), s.hunks.len(), s.lines.clone()))
+            .collect();
+        assert_eq!(sections, [("a.rs", 1, 0..6), ("café \"q\".rs", 1, 6..12)]);
+    }
+
+    #[test]
     fn sections_survive_custom_diff_prefixes() {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
@@ -869,6 +975,37 @@ Binary files a/my logo.png and b/my logo.png differ
         let d = load(&repo, &root, Some("no-such-ref")).unwrap();
         assert_eq!(d.base, "HEAD", "unusable base falls back to HEAD");
         assert!(!has_remote(&repo));
+    }
+
+    #[test]
+    fn spaces_and_non_ascii_paths_resolve_to_their_own_section() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("a.rs"), "a\n").unwrap();
+        std::fs::write(root.join("my file.txt"), "x\n").unwrap();
+        std::fs::write(root.join("café.rs"), "c\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        for file in ["a.rs", "my file.txt", "café.rs"] {
+            std::fs::write(root.join(file), "changed\n").unwrap();
+        }
+        std::fs::write(root.join("new file.txt"), "n\n").unwrap();
+        std::fs::write(root.join("ñ.txt"), "n\n").unwrap();
+        let repo = Repo::discover(&root).unwrap();
+
+        let d = load(&repo, &root, None).unwrap();
+        let mut paths: Vec<&str> = d.sections.iter().map(|s| s.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            ["a.rs", "café.rs", "my file.txt", "new file.txt", "ñ.txt"]
+        );
+        assert!(
+            d.sections.iter().all(|s| s.hunks.len() == 1),
+            "{:?}",
+            d.sections
+        );
     }
 
     #[test]

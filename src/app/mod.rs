@@ -3963,11 +3963,9 @@ mod tests {
         assert!(review(&app).excerpt.is_some());
         app.handle_mouse(ReviewMouse::Select(99));
         assert_eq!(review(&app).selected, Some(2), "out of range is ignored");
-        app.handle_mouse(ReviewMouse::ScrollDiff(-3));
-        assert_eq!(review(&app).scroll, 0);
-        app.handle_mouse(ReviewMouse::ScrollDiff(3));
+        app.handle_mouse(ReviewMouse::ScrollDiffTo(3));
         assert_eq!(review(&app).scroll, 3);
-        app.handle_mouse(ReviewMouse::ScrollDiff(10_000));
+        app.handle_mouse(ReviewMouse::ScrollDiffTo(10_000));
         assert_eq!(review(&app).scroll, app.review_max_scroll(review(&app)));
     }
 

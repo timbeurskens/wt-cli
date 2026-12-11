@@ -1595,12 +1595,31 @@ mod tests {
         );
         let (dx, dy) = (p.diff.x + 1, p.diff.y + 1);
         assert_eq!(
+            p.mouse(mouse(MouseEventKind::ScrollUp, dx, dy)),
+            Some(ReviewMouse::ScrollDiffTo(0))
+        );
+
+        // Scrolled far past the end: the wheel works from what is shown.
+        let mut long = test_support::review_diff();
+        long.patch = (0..100).map(|i| format!("+line {i}")).collect();
+        let mut view = test_support::review_selected(0);
+        view.diff = Load::Ready(long);
+        view.selected = None;
+        view.excerpt = None;
+        view.scroll = 10_000;
+        app.mode = Mode::Review(view);
+        let mut ui = UiState::default();
+        draw_at(&app, &mut ui, 120, 40);
+        let p = &mut ui.review;
+        let end = 100 - usize::from(p.diff.height);
+        let (dx, dy) = (p.diff.x + 1, p.diff.y + 1);
+        assert_eq!(
             p.mouse(mouse(MouseEventKind::ScrollDown, dx, dy)),
-            Some(ReviewMouse::ScrollDiff(3))
+            Some(ReviewMouse::ScrollDiffTo(end))
         );
         assert_eq!(
             p.mouse(mouse(MouseEventKind::ScrollUp, dx, dy)),
-            Some(ReviewMouse::ScrollDiff(-3))
+            Some(ReviewMouse::ScrollDiffTo(end - 3))
         );
 
         let mut diff = test_support::review_diff();
