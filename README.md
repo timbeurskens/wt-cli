@@ -43,6 +43,9 @@ key hints at the bottom.
 - **Review queue**: `R` steps through finished Claude runs with their full
   diff against the base branch. Accept, follow up, dismiss or discard each
   one without leaving the keyboard.
+- **Semantic diffs**: the review view and `wt diff` list the functions,
+  types and sections that changed (via sem-core), mark cosmetic edits
+  (whitespace, layout, comments), and `{` / `}` jump between them.
 - **Merge between worktrees** (`m`, `wt merge`): land a worktree's branch in
   another worktree locally — merge commit, fast-forward or squash. Works in
   repositories without any remote; conflicts are rolled back.
@@ -60,7 +63,7 @@ key hints at the bottom.
 cargo install --path .
 ```
 
-Requires `git` ≥ 2.36 on `PATH` and Rust ≥ 1.85 to build.
+Requires `git` ≥ 2.36 on `PATH` and Rust ≥ 1.100 to build.
 
 ### Shell integration
 
@@ -150,11 +153,16 @@ chosen. In the remove dialog, `f` toggles force, `b` also deletes the branch, an
 cancels; after an earlier run, `Tab` moves to the session choice, where
 `←` / `→` (or `Space`) switch between a new session and continuing the
 last one. In the merge dialog, `j` / `k` (or `1`–`9`) pick the target,
-`s` cycles the merge style and `Enter` merges. In the review view: `j` /
-`k`, `Space` / `PgDn`, `g` / `G` scroll; `n` / `p` (or `Tab`) move through
-the queue; `a` accepts, `m` merges into a chosen worktree, `c` follows up,
+`s` cycles the merge style and `Enter` merges. In the review view, `j` /
+`k` select a file or entity in the change summary and show its line diff,
+`Esc` shows the whole line diff again; `Space` / `PgDn`, `PgUp`, `g` / `G`
+scroll the line diff; `{` / `}` select the previous / next changed entity
+(function, type, section); a click selects a row and the mouse wheel
+scrolls the pane under the pointer (while the review is open `wt` captures
+the mouse; hold Shift — Option in iTerm2 — to select text); `n` / `p` (or
+`Tab`) move through the queue; `a` accepts, `m` merges into a chosen worktree, `c` follows up,
 `C` opens the session, `o` opens the editor, `x` dismisses, `d` discards,
-`r` reloads and `Esc` closes.
+`r` reloads and `Esc` closes (once nothing is selected).
 
 ## CLI
 
@@ -174,6 +182,7 @@ purpose as well.
 | `wt path <query>` | Print a worktree's path, e.g. `code "$(wt path login)"`. |
 | `wt set [<query>] [--purpose …] [--state …] [--tag <t>]… [--clear-tags] [--link …] [--clear-link] [--pin \| --unpin] [--notes <text>\|-]` | Update metadata; defaults to the worktree you are in. `--notes -` reads stdin. |
 | `wt show [<query>]` | Details: purpose, state, tags, link, status, recent commits, the latest Claude run, notes. |
+| `wt diff [<query>] [--base <ref>] [--json]` | Which functions, types and sections a worktree changed since its base (committed, uncommitted and untracked), cosmetic edits marked. `--json` for scripts and agents. |
 | `wt rm <query> [--force] [--delete-branch]` (alias `remove`) | Remove a worktree and its metadata (never the main worktree). |
 | `wt prune` | `git worktree prune`, then drop metadata of worktrees that no longer exist. |
 | `wt merge [<query>] [--into <query>] [--style merge\|ff\|squash] [--commit] [-m/--message <msg>]` | Merge a worktree's branch (default: the current one) into another worktree (default: the one with the base branch, else the main worktree). `--commit` commits uncommitted changes first. Marks the worktree `done`. |
@@ -256,10 +265,12 @@ status. `wt prune` drops runs of worktrees that no longer exist.
 ## Reviewing, merging and pull requests
 
 **Review queue.** Every worktree whose Claude run has finished waits in the
-review queue, oldest first. `R` opens it: Claude's prompt and summary, the
-commits it made, untracked files and the full diff against the merge base
-with the base branch (`default_base`) — committed and uncommitted work
-together. For each entry:
+review queue, oldest first. `R` opens it: on one side Claude's prompt and
+summary, the commits it made and the change summary (every changed file,
+untracked ones included, with its changed entities); on the other the line
+diff against the merge base with the base branch (`default_base`) —
+committed, uncommitted and untracked work together — or the part of it the
+selected file or entity covers. For each entry:
 
 - `a` **accept**. With a remote: commit any uncommitted changes, push the
   branch and open a pull request (or reuse the open one); the PR link is
@@ -374,6 +385,7 @@ rename). `wt prune` drops entries for worktrees that no longer exist.
  claude.rs                  detached headless Claude Code runs per worktree
  compose.rs                 commit messages / PRs written by Claude in your style
  sync.rs                    push, pull, rebase and branch switches per worktree
+ semantic.rs                entity-level change summaries (sem-core)
  git/*, meta/*, config.rs   git plumbing, metadata store, configuration
  model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs   leaf utilities
 ```
@@ -397,6 +409,7 @@ rename). `wt prune` drops entries for worktrees that no longer exist.
   (text fields), nucleo-matcher (fuzzy matching), jiff (time), clap +
   clap_complete (CLI), serde/toml/serde_json, tempfile (atomic writes),
   open (URLs), directories, shell-words / shellexpand / path-clean,
+  sem-core (entity-level diffs; file contents still come from the git CLI),
   wait-timeout (bounded Claude calls).
 
 ## Development

@@ -199,8 +199,7 @@ fn right_badges(app: &App, wt: &Worktree) -> Vec<Span<'static>> {
         .snapshot
         .ready()
         .and_then(crate::model::GitSnapshot::last_activity)
-        .map(|ts| timefmt::relative(app.now, ts))
-        .unwrap_or_default();
+        .map_or_default(|ts| timefmt::relative(app.now, ts));
     spans.push(Span::styled(format!(" {age:>AGE_WIDTH$}"), theme::dim()));
     spans
 }

@@ -3,40 +3,109 @@
 
 use std::borrow::Cow;
 
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
-use super::{detail, hint_line, theme, truncate};
-use crate::app::{App, ReviewView};
+use super::{WIDE_LAYOUT_MIN_WIDTH, detail, fitting_hints, hint_line, theme, truncate};
+use crate::app::{App, RESULT_LINES, ReviewMouse, ReviewView};
 use crate::claude;
-use crate::model::Load;
+use crate::model::{Load, WorktreeKey};
 use crate::review::ReviewDiff;
+use crate::semantic::{ChangeKind, EntityDiff, SemanticSummary, SummaryRow};
 
-/// Lines of Claude's result shown above the diff.
-const RESULT_LINES: usize = 6;
+/// Render-derived state of the review view's panes, kept between frames.
+#[derive(Debug, Default)]
+pub struct ReviewPanes {
+    /// Inner area of the summary pane in the last frame.
+    pub summary: Rect,
+    /// Inner area of the diff pane in the last frame.
+    pub diff: Rect,
+    /// First line the diff pane showed in the last frame, and the largest
+    /// value that still fills it (the wheel scrolls between the two).
+    pub diff_scroll: usize,
+    pub diff_max: usize,
+    /// First visible line of the summary pane.
+    pub offset: usize,
+    /// Line of the summary pane that holds the first change-summary row.
+    pub first_row: usize,
+    /// Number of change-summary rows.
+    pub rows: usize,
+    /// Selection the offset was last adjusted for.
+    pub followed: Option<usize>,
+    /// Review entry the offset belongs to.
+    pub entry: Option<WorktreeKey>,
+}
 
-pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, view: &ReviewView) {
+/// Lines one wheel notch scrolls.
+const WHEEL_LINES: usize = 3;
+
+impl ReviewPanes {
+    /// Hit-test a mouse event against the last frame: a left click on a
+    /// change-summary row selects it, the wheel scrolls the pane under the
+    /// pointer (the summary pane right here, the diff pane through `App`).
+    pub fn mouse(&mut self, event: MouseEvent) -> Option<ReviewMouse> {
+        let at = Position::new(event.column, event.row);
+        let in_summary = self.summary.contains(at);
+        let in_diff = self.diff.contains(at);
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) if in_summary => {
+                let line = self.offset + usize::from(event.row - self.summary.y);
+                let row = line.checked_sub(self.first_row)?;
+                (row < self.rows).then_some(ReviewMouse::Select(row))
+            }
+            MouseEventKind::ScrollDown if in_summary => {
+                self.offset += WHEEL_LINES;
+                None
+            }
+            MouseEventKind::ScrollUp if in_summary => {
+                self.offset = self.offset.saturating_sub(WHEEL_LINES);
+                None
+            }
+            MouseEventKind::ScrollDown if in_diff => Some(ReviewMouse::ScrollDiffTo(
+                (self.diff_scroll + WHEEL_LINES).min(self.diff_max),
+            )),
+            MouseEventKind::ScrollUp if in_diff => Some(ReviewMouse::ScrollDiffTo(
+                self.diff_scroll.saturating_sub(WHEEL_LINES),
+            )),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn render(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    view: &ReviewView,
+    panes: &mut ReviewPanes,
+) {
+    let split = [Constraint::Percentage(40), Constraint::Fill(1)];
+    let [summary, diff] = if area.width >= WIDE_LAYOUT_MIN_WIDTH {
+        area.layout(&Layout::horizontal(split))
+    } else {
+        area.layout(&Layout::vertical(split))
+    };
+    render_summary(frame, summary, app, view, panes);
+    render_diff(frame, diff, app, view, panes);
+}
+
+/// The run, the commits and the change summary, the selected row marked.
+fn render_summary(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    view: &ReviewView,
+    panes: &mut ReviewPanes,
+) {
     let queue = app.review_queue();
     let position = queue
         .iter()
         .position(|k| k == &view.key)
         .map_or_else(String::new, |i| format!("{}/{} ", i + 1, queue.len()));
-    let accept = if app.has_remote {
-        "publish PR"
-    } else {
-        "merge"
-    };
-    let mut bottom = hint_line(&[
-        ("a", accept),
-        ("m", "merge into…"),
-        ("c", "follow up"),
-        ("x", "dismiss"),
-        ("d", "discard"),
-        ("n/p", "next/prev"),
-    ]);
-    bottom.spans.push(Span::raw(" "));
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::border_focus())
@@ -44,44 +113,142 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, view: &ReviewView
             Span::styled(" Review ", theme::heading()),
             Span::styled(position, theme::dim()),
             Span::styled(format!("{} ", view.name), theme::bold()),
-        ]))
+        ]));
+    let inner = block.inner(area);
+    let height = usize::from(inner.height);
+    let (mut lines, first_row) = summary_lines(app, view, usize::from(inner.width));
+    if let Some(line) = view.selected.and_then(|i| lines.get_mut(first_row + i)) {
+        *line = std::mem::take(line).patch_style(theme::selected());
+    }
+
+    if panes.entry.as_ref() != Some(&view.key) {
+        panes.entry = Some(view.key.clone());
+        panes.offset = 0;
+        panes.followed = None;
+    }
+    if view.selected != panes.followed {
+        if let Some(line) = view.selected.map(|i| first_row + i) {
+            if line < panes.offset {
+                panes.offset = line;
+            } else if line >= panes.offset + height {
+                panes.offset = line + 1 - height;
+            }
+        }
+        panes.followed = view.selected;
+    }
+    panes.offset = panes.offset.min(lines.len().saturating_sub(height));
+    panes.summary = inner;
+    panes.first_row = first_row;
+    panes.rows = view.diff.ready().map_or(0, |d| d.semantic.rows().len());
+
+    let shown: Vec<Line> = lines.into_iter().skip(panes.offset).take(height).collect();
+    frame.render_widget(Paragraph::new(shown).block(block), area);
+}
+
+/// The line diff, or the selected row's part of it.
+fn render_diff(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    view: &ReviewView,
+    panes: &mut ReviewPanes,
+) {
+    let accept = if app.has_remote {
+        "publish PR"
+    } else {
+        "merge"
+    };
+    let hints = [
+        ("a", accept),
+        ("m", "merge into…"),
+        ("c", "follow up"),
+        ("x", "dismiss"),
+        ("d", "discard"),
+        ("n/p", "next/prev"),
+    ];
+    let mut bottom = hint_line(&fitting_hints(
+        &hints,
+        usize::from(area.width).saturating_sub(4),
+    ));
+    bottom.spans.push(Span::raw(" "));
+    let diff = view.diff.ready();
+    let title = diff_title(diff, view.selected);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border())
+        .title(Span::styled(
+            format!(
+                " {} ",
+                truncate(&title, usize::from(area.width).saturating_sub(4))
+            ),
+            theme::heading(),
+        ))
         .title_bottom(bottom.right_aligned());
     let inner = block.inner(area);
-    let width = usize::from(inner.width);
+    panes.diff = inner;
     let visible = usize::from(inner.height);
-
-    // Only the visible window of the (possibly huge) patch is turned into
-    // lines: everything above it is small and built in full.
-    let header = lines(app, view, width);
-    let (patch, trailer): (&[String], _) = match &view.diff {
-        Load::Ready(diff) if !diff.is_empty() => (
-            &diff.patch,
-            diff.truncated.then(|| {
+    let (mut scroll, mut max) = (0, 0);
+    let shown: Vec<Line> = match (diff, &view.excerpt) {
+        (Some(diff), Some(excerpt)) if excerpt.ranges.is_empty() => {
+            let note = if diff.truncated {
+                "beyond the truncated diff — o opens the worktree in your editor"
+            } else {
+                "no line diff for this entry"
+            };
+            vec![Line::styled(note, theme::dim())]
+        }
+        (Some(diff), Some(excerpt)) => {
+            max = excerpt.lines.saturating_sub(visible);
+            scroll = view.scroll.min(max);
+            excerpt
+                .ranges
+                .iter()
+                .flat_map(|r| diff.patch.get(r.clone()).unwrap_or_default())
+                .skip(scroll)
+                .take(visible)
+                .map(|l| patch_line(l))
+                .collect()
+        }
+        (Some(diff), None) => {
+            let trailer = diff.truncated.then(|| {
                 Line::styled(
                     "… diff truncated — o opens the worktree in your editor",
                     theme::warning(),
                 )
-            }),
-        ),
-        _ => (&[], None),
-    };
-    let total = header.len() + patch.len() + usize::from(trailer.is_some());
-    let scroll = view.scroll.min(total.saturating_sub(visible));
-    let skip_patch = scroll.saturating_sub(header.len());
-    let shown: Vec<Line> = header
-        .into_iter()
-        .skip(scroll)
-        .chain(
-            patch
-                .get(skip_patch..)
+            });
+            let total = diff.patch.len() + usize::from(trailer.is_some());
+            max = total.saturating_sub(visible);
+            scroll = view.scroll.min(max);
+            diff.patch
+                .get(scroll..)
                 .unwrap_or_default()
                 .iter()
-                .map(|l| patch_line(l)),
-        )
-        .chain(trailer.filter(|_| skip_patch <= patch.len()))
-        .take(visible)
-        .collect();
+                .map(|l| patch_line(l))
+                .chain(trailer)
+                .take(visible)
+                .collect()
+        }
+        (None, _) => Vec::new(),
+    };
+    panes.diff_scroll = scroll;
+    panes.diff_max = max;
     frame.render_widget(Paragraph::new(shown).block(block), area);
+}
+
+/// `line diff`, `src/a.rs` or `src/a.rs · function f`.
+fn diff_title(diff: Option<&ReviewDiff>, selected: Option<usize>) -> String {
+    let row = diff.zip(selected).and_then(|(d, i)| {
+        let row = *d.semantic.rows().get(i)?;
+        Some((d, row))
+    });
+    match row {
+        Some((d, SummaryRow::File(i))) => d.semantic.files[i].path.clone(),
+        Some((d, SummaryRow::Entity(i))) => {
+            let e = &d.semantic.entities[i];
+            format!("{} · {} {}", e.file, e.kind, e.name)
+        }
+        None => "line diff".to_owned(),
+    }
 }
 
 /// A patch line, coloured by kind, tabs expanded.
@@ -94,9 +261,14 @@ fn patch_line(line: &str) -> Line<'_> {
     Line::styled(text, theme::diff_line(line))
 }
 
-/// Everything above the patch: the run's prompt and result, the diff
-/// summary, commits and untracked files.
-fn lines(app: &App, view: &ReviewView, width: usize) -> Vec<Line<'static>> {
+/// The summary pane's lines: the run's prompt and result, the changes
+/// line, commits and the change summary; plus the index of the line that
+/// holds the first change-summary row.
+pub(super) fn summary_lines(
+    app: &App,
+    view: &ReviewView,
+    width: usize,
+) -> (Vec<Line<'static>>, usize) {
     let mut out = Vec::new();
     if let Some(run) = app.claude_of(&view.key) {
         out.push(detail::claude_status_line(app, run));
@@ -125,15 +297,21 @@ fn lines(app: &App, view: &ReviewView, width: usize) -> Vec<Line<'static>> {
         }
         out.push(Line::default());
     }
+    let mut first_row = out.len();
     match &view.diff {
         Load::Pending => out.push(Line::from(vec![
             Span::styled(theme::spinner(app.tick), theme::key()),
             Span::styled(" loading the diff…", theme::dim()),
         ])),
         Load::Failed(e) => out.push(Line::styled(format!("✗ {e}"), theme::error())),
-        Load::Ready(diff) => out.extend(diff_header(app, diff, width)),
+        Load::Ready(diff) => {
+            out.extend(diff_header(app, diff, width));
+            // The counts line comes first.
+            first_row = out.len() + 1;
+            out.extend(entity_lines(&diff.semantic, width));
+        }
     }
-    out
+    (out, first_row)
 }
 
 fn diff_header(app: &App, diff: &ReviewDiff, width: usize) -> Vec<Line<'static>> {
@@ -180,12 +358,91 @@ fn diff_header(app: &App, diff: &ReviewDiff, width: usize) -> Vec<Line<'static>>
         line.spans.insert(0, Span::raw("  "));
         out.push(line);
     }
-    for file in &diff.untracked {
-        out.push(Line::from(vec![
-            Span::styled("  ?? ", theme::untracked()),
-            Span::raw(file.clone()),
-        ]));
-    }
-    out.push(Line::default());
     out
+}
+
+/// The change summary: a counts line, then one line per row of
+/// [`SemanticSummary::rows`], then the note when it is unavailable.
+fn entity_lines(summary: &SemanticSummary, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    if !summary.is_empty() {
+        let counts = summary.counts();
+        let mut line = vec![Span::styled("entities ", theme::label())];
+        for (n, glyph, style) in [
+            (counts.added, "+", theme::clean()),
+            (counts.modified, "~", theme::modified()),
+            (counts.deleted, "−", theme::error()),
+            (counts.moved, "→", theme::branch()),
+        ] {
+            if n > 0 {
+                line.push(Span::styled(format!(" {glyph}{n}"), style));
+            }
+        }
+        if counts.cosmetic > 0 {
+            line.push(Span::styled(
+                format!(" · {} cosmetic", counts.cosmetic),
+                theme::dim(),
+            ));
+        }
+        out.push(Line::from(line));
+        for group in summary.by_file() {
+            let file = group.file;
+            let mut line = vec![Span::styled(format!("  {}", file.path), theme::bold())];
+            if file.regions > 0 {
+                line.push(Span::styled(
+                    format!(
+                        "  ~{} region{}",
+                        file.regions,
+                        if file.regions == 1 { "" } else { "s" }
+                    ),
+                    theme::modified(),
+                ));
+            }
+            if let Some(label) = file.label() {
+                line.push(Span::styled(format!("  {label}"), theme::dim()));
+            }
+            out.push(Line::from(line));
+            out.extend(group.entities.iter().map(entity_line));
+        }
+    }
+    if let Some(unavailable) = &summary.unavailable {
+        out.push(Line::styled(
+            truncate(&format!("  {unavailable}"), width).into_owned(),
+            theme::dim(),
+        ));
+    }
+    out
+}
+
+fn entity_line(entity: &EntityDiff) -> Line<'static> {
+    let glyph_style = if entity.cosmetic {
+        theme::dim()
+    } else {
+        match entity.change {
+            ChangeKind::Added => theme::clean(),
+            ChangeKind::Modified => theme::modified(),
+            ChangeKind::Deleted => theme::error(),
+            ChangeKind::Moved | ChangeKind::Renamed | ChangeKind::Reordered => theme::branch(),
+        }
+    };
+    let name_style = if entity.cosmetic {
+        theme::dim()
+    } else {
+        Style::default()
+    };
+    let mut spans = vec![
+        Span::styled(format!("    {} ", entity.glyph()), glyph_style),
+        Span::styled(format!("{} ", entity.kind), theme::dim()),
+        Span::styled(entity.name.clone(), name_style),
+    ];
+    if let Some(from) = &entity.from {
+        spans.push(Span::styled(format!(" from {from}"), theme::dim()));
+    }
+    if let Some(lines) = entity.lines_label() {
+        spans.push(Span::styled(format!("  {lines}"), theme::dim()));
+    }
+    if entity.cosmetic {
+        spans.push(Span::styled("  cosmetic", theme::dim()));
+    }
+    Line::from(spans)
 }

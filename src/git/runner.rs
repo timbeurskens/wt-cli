@@ -63,6 +63,21 @@ impl Git {
         }
     }
 
+    /// Like [`Git::run`], but exit `codes` count as success too — e.g. `1`
+    /// from `diff --no-index`, which means "the files differ".
+    pub fn run_accepting<I, S>(&self, args: I, codes: &[i32]) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let (args, output) = self.execute(args)?;
+        if output.status.success() || output.status.code().is_some_and(|c| codes.contains(&c)) {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(failure(&args, &output))
+        }
+    }
+
     /// Like [`Git::run`] but returns `Ok(None)` instead of an error when git
     /// exits non-zero (spawn failures are still errors). Useful for probes
     /// such as `rev-parse --verify`.
@@ -159,6 +174,21 @@ mod tests {
         let git = Git::new(dir.path());
         assert_eq!(git.try_run(["rev-parse", "--git-dir"]).unwrap(), None);
         assert!(git.try_run(["--version"]).unwrap().is_some());
+    }
+
+    #[test]
+    fn run_accepting_returns_stdout_for_listed_exit_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "x\n").unwrap();
+        std::fs::write(dir.path().join("b"), "y\n").unwrap();
+        let git = Git::new(dir.path());
+        let args = ["diff", "--no-index", "--no-ext-diff", "a", "b"];
+        assert!(git.run(args).is_err());
+        assert!(git.run_accepting(args, &[1]).unwrap().contains("+y"));
+        assert!(matches!(
+            git.run_accepting(["rev-parse", "--git-dir"], &[1]),
+            Err(Error::Git { .. })
+        ));
     }
 
     #[test]

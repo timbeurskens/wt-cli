@@ -223,8 +223,7 @@ fn render_state_picker(frame: &mut Frame, area: Rect, app: &App, selected: usize
         .collect();
     let name = app
         .selected()
-        .map(crate::model::Worktree::display_name)
-        .unwrap_or_default();
+        .map_or_default(crate::model::Worktree::display_name);
     let rect = popup_area(area, 32, u16_len(lines.len()).saturating_add(2));
     let bottom = Line::from(vec![
         Span::styled("↵", theme::key()),

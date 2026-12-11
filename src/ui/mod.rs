@@ -13,6 +13,8 @@ mod popup;
 mod review;
 mod theme;
 
+pub use review::ReviewPanes;
+
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -40,6 +42,8 @@ const FILTER_MAX_WIDTH: u16 = 32;
 pub struct UiState {
     /// Scroll offset/selection for the worktree list.
     pub list: ListState,
+    /// Pane areas and the summary pane's offset in the review view.
+    pub review: ReviewPanes,
 }
 
 /// Draw the whole UI. Must not panic for any terminal size (including 0×0
@@ -65,7 +69,7 @@ pub fn draw(frame: &mut Frame, app: &App, ui: &mut UiState) {
 
     let mut cursor = header.and_then(|h| render_header(frame, h, app));
     if let Mode::Review(view) = &app.mode {
-        review::render(frame, body, app, view);
+        review::render(frame, body, app, view, &mut ui.review);
     } else {
         render_body(frame, body, app, ui);
     }
@@ -286,12 +290,13 @@ fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
         Mode::ClaudePrompt(_) => &[("↵", "run"), ("esc", "cancel")],
         // The review's actions are listed on its border.
         Mode::Review(_) => &[
-            ("j/k", "scroll"),
-            ("g/G", "top/end"),
+            ("j/k", "select"),
+            ("{/}", "entity"),
+            ("space/pgup", "scroll"),
             ("o", "editor"),
             ("C", "claude"),
             ("r", "reload"),
-            ("esc", "close"),
+            ("esc", "back"),
         ],
         Mode::SwitchBranch(_) => &[
             ("^n/^p", "pick"),
@@ -515,6 +520,7 @@ pub(crate) mod test_support {
     use crate::meta::{MetaFile, WorkState, WorktreeMeta};
     use crate::model::{GitSnapshot, Load, Worktree, WorktreeKey};
     use crate::review::{PublishRequest, ReviewDiff};
+    use crate::semantic::{ChangeKind, ChangedFile, EntityDiff, SemanticSummary};
 
     pub const NOW: i64 = 1_750_000_000;
 
@@ -835,6 +841,7 @@ pub(crate) mod test_support {
                 scroll: 10_000,
                 ..review_view(Load::Ready(review_diff()))
             }),
+            Mode::Review(review_selected(3)),
             Mode::Review(review_view(Load::Pending)),
             Mode::Review(review_view(Load::Failed("bad revision".into()))),
             Mode::Review(review_view(Load::Ready(ReviewDiff {
@@ -934,6 +941,67 @@ pub(crate) mod test_support {
             timestamp: NOW - 60,
         }];
         diff.untracked = vec!["src/token_cache.rs".into()];
+        let entity = |file: &str, kind: &str, name: &str, change, cosmetic, lines| EntityDiff {
+            file: file.into(),
+            kind: kind.into(),
+            name: name.into(),
+            change,
+            from: None,
+            old_file: None,
+            cosmetic,
+            lines: Some(lines),
+            old_lines: None,
+        };
+        diff.semantic = SemanticSummary {
+            entities: vec![
+                entity(
+                    "src/auth.rs",
+                    "function",
+                    "refresh",
+                    ChangeKind::Modified,
+                    false,
+                    (1, 1),
+                ),
+                entity(
+                    "src/auth.rs",
+                    "function",
+                    "normalize",
+                    ChangeKind::Modified,
+                    true,
+                    (5, 7),
+                ),
+                entity(
+                    "src/token_cache.rs",
+                    "struct",
+                    "TokenCache",
+                    ChangeKind::Added,
+                    false,
+                    (1, 4),
+                ),
+            ],
+            files: vec![
+                ChangedFile {
+                    path: "Cargo.lock".into(),
+                    regions: 4,
+                    ..ChangedFile::default()
+                },
+                ChangedFile {
+                    path: "logo.png".into(),
+                    not_analysed: Some("binary".into()),
+                    ..ChangedFile::default()
+                },
+                ChangedFile {
+                    path: "src/auth.rs".into(),
+                    ..ChangedFile::default()
+                },
+                ChangedFile {
+                    path: "src/token_cache.rs".into(),
+                    untracked: true,
+                    ..ChangedFile::default()
+                },
+            ],
+            unavailable: None,
+        };
         diff
     }
 
@@ -944,6 +1012,20 @@ pub(crate) mod test_support {
             path: PathBuf::from("/home/u/repo.worktrees/feat-login"),
             diff,
             scroll: 0,
+            selected: None,
+            excerpt: None,
+            reselect: None,
+        }
+    }
+
+    /// The review fixture with change-summary row `row` selected.
+    pub fn review_selected(row: usize) -> ReviewView {
+        let diff = review_diff();
+        let excerpt = crate::review::excerpt(&diff, diff.semantic.rows()[row]);
+        ReviewView {
+            selected: Some(row),
+            excerpt: Some(excerpt),
+            ..review_view(Load::Ready(diff))
         }
     }
 
@@ -1149,8 +1231,7 @@ mod tests {
         assert_eq!(pos.y, 0);
         let col = header
             .find("/ log")
-            .map(|b| header[..b].chars().count())
-            .unwrap_or_default();
+            .map_or_default(|b| header[..b].chars().count());
         assert_eq!(usize::from(pos.x), col + 2 + 3, "cursor after 'log'");
     }
 
@@ -1296,7 +1377,7 @@ mod tests {
             .into_iter()
             .find(|m| matches!(m, Mode::Review(v) if matches!(v.diff, Load::Ready(_)) && v.scroll == 0))
             .unwrap();
-        let s = screen(&app, 120, 40);
+        let s = screen(&app, 200, 50);
         assert!(s.contains("Review 2/2 feat/login"), "{s}");
         assert!(
             s.contains("Make the login flow handle expired"),
@@ -1307,49 +1388,259 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("Handle expired refresh tokens"), "{s}");
-        assert!(s.contains("?? src/token_cache.rs"), "{s}");
+        assert!(s.contains("src/token_cache.rs  untracked"), "{s}");
         assert!(s.contains("+fn refresh() -> Result<Token> {}"), "{s}");
         assert!(s.contains("a merge"), "accept merges without a remote: {s}");
         app.has_remote = true;
         assert!(screen(&app, 120, 40).contains("a publish PR"));
+        assert!(
+            screen(&app, 60, 20).contains("a publish PR"),
+            "accept fits first"
+        );
     }
 
     #[test]
-    fn review_view_scrolls_into_the_patch_and_clamps() {
+    fn review_view_lists_changed_entities() {
+        let mut app = test_support::app_with_claude();
+        app.mode = test_support::all_modes()
+            .into_iter()
+            .find(|m| matches!(m, Mode::Review(v) if matches!(v.diff, Load::Ready(_)) && v.scroll == 0))
+            .unwrap();
+        let s = screen(&app, 120, 40);
+        for needle in [
+            "entities",
+            "+1",
+            "~2",
+            "1 cosmetic",
+            "function refresh",
+            "L1",
+            "logo.png  binary",
+            "struct TokenCache",
+            "Cargo.lock",
+            "~4 regions",
+        ] {
+            assert!(s.contains(needle), "{needle}: {s}");
+        }
+    }
+
+    fn review_mode(view: crate::app::ReviewView) -> Mode {
+        Mode::Review(view)
+    }
+
+    #[test]
+    fn diff_pane_scrolls_the_line_diff_and_clamps() {
         let mut app = test_support::app_with_claude();
         let mut diff = test_support::review_diff();
         diff.patch = (0..100).map(|i| format!("+line {i}")).collect();
         diff.truncated = true;
         let view = |scroll| {
-            Mode::Review(crate::app::ReviewView {
-                key: WorktreeKey::Linked("login".into()),
-                name: "feat/login".into(),
-                path: std::path::PathBuf::from("/x"),
-                diff: Load::Ready(diff.clone()),
+            review_mode(crate::app::ReviewView {
                 scroll,
+                ..test_support::review_selected(3)
             })
         };
-        app.mode = view(0);
-        let top = screen(&app, 80, 20);
+        let whole = |scroll| {
+            let mut v = test_support::review_selected(0);
+            v.diff = Load::Ready(diff.clone());
+            v.selected = None;
+            v.excerpt = None;
+            v.scroll = scroll;
+            review_mode(v)
+        };
+        app.mode = whole(0);
+        let top = screen(&app, 80, 30);
         assert!(
-            top.contains("vs main") && !top.contains("+line 99"),
+            top.contains("+line 0") && !top.contains("+line 99"),
             "{top}"
         );
 
-        // Past the header: the window starts inside the patch.
-        app.mode = view(60);
-        let mid = screen(&app, 80, 20);
-        assert!(!mid.contains("vs main"), "{mid}");
+        app.mode = whole(60);
+        let mid = screen(&app, 80, 30);
+        assert!(mid.contains("prompt"), "the summary pane stays put: {mid}");
         assert!(
-            mid.contains("+line 5") && !mid.contains("+line 99"),
+            mid.contains("+line 60") && !mid.contains("+line 59"),
             "{mid}"
         );
 
-        // Beyond the end: clamped so the last page shows, trailer included.
-        app.mode = view(10_000);
-        let end = screen(&app, 80, 20);
+        app.mode = whole(10_000);
+        let end = screen(&app, 80, 30);
         assert!(end.contains("+line 99"), "{end}");
         assert!(end.contains("diff truncated"), "{end}");
+
+        app.mode = view(10_000);
+        let s = screen(&app, 80, 30);
+        assert!(
+            s.contains("+fn refresh() -> Result<Token> {}"),
+            "clamped excerpt: {s}"
+        );
+    }
+
+    #[test]
+    fn review_view_has_summary_and_diff_panes() {
+        let mut app = test_support::app_with_claude();
+        app.mode = review_mode(crate::app::ReviewView {
+            selected: None,
+            excerpt: None,
+            ..test_support::review_selected(0)
+        });
+        let s = screen(&app, 120, 40);
+        for needle in [
+            "Review 2/2 feat/login",
+            "line diff",
+            "src/token_cache.rs  untracked",
+            "+fn refresh() -> Result<Token> {}",
+        ] {
+            assert!(s.contains(needle), "{needle}: {s}");
+        }
+    }
+
+    #[test]
+    fn selecting_an_entity_titles_the_diff_pane() {
+        let mut app = test_support::app_with_claude();
+        app.mode = review_mode(test_support::review_selected(3));
+        let s = screen(&app, 120, 40);
+        assert!(s.contains("src/auth.rs · function refresh"), "{s}");
+        assert!(s.contains("+fn refresh() -> Result<Token> {}"), "{s}");
+        app.mode = review_mode(test_support::review_selected(2));
+        let s = screen(&app, 120, 40);
+        assert!(s.contains(" src/auth.rs "), "{s}");
+        assert!(!s.contains("line diff"), "{s}");
+    }
+
+    #[test]
+    fn an_entity_past_the_cap_points_to_the_editor() {
+        let mut app = test_support::app_with_claude();
+        let mut view = test_support::review_selected(6);
+        view.excerpt = Some(crate::review::Excerpt::default());
+        app.mode = review_mode(view.clone());
+        assert!(
+            screen(&app, 120, 40).contains("no line diff for this entry"),
+            "{}",
+            screen(&app, 120, 40)
+        );
+        if let Load::Ready(diff) = &mut view.diff {
+            diff.truncated = true;
+        }
+        app.mode = review_mode(view);
+        let s = screen(&app, 120, 40);
+        assert!(
+            s.contains("beyond the truncated diff — o opens the worktree in your editor"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn summary_pane_follows_the_selection() {
+        let mut app = test_support::app_with_claude();
+        let mut diff = test_support::review_diff();
+        diff.semantic.entities = (0..40)
+            .map(|i| crate::semantic::EntityDiff {
+                name: format!("entity_{i:02}"),
+                ..diff.semantic.entities[0].clone()
+            })
+            .collect();
+        let rows = diff.semantic.rows();
+        let last = rows
+            .iter()
+            .position(|r| *r == crate::semantic::SummaryRow::Entity(39))
+            .unwrap();
+        let excerpt = crate::review::excerpt(&diff, rows[last]);
+        let mut view = test_support::review_selected(0);
+        view.diff = Load::Ready(diff);
+        view.selected = Some(last);
+        view.excerpt = Some(excerpt);
+        app.mode = review_mode(view);
+        let s = screen(&app, 60, 20);
+        assert!(s.contains("entity_39"), "{s}");
+    }
+
+    #[test]
+    fn review_panes_map_clicks_and_wheel() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        use crate::app::{ReviewMouse, ReviewView};
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let draw_at = |app: &App, ui: &mut UiState, w, h| {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| draw(f, app, ui)).unwrap();
+        };
+        let mut app = test_support::app_with_claude();
+        app.mode = Mode::Review(ReviewView {
+            selected: None,
+            excerpt: None,
+            ..test_support::review_selected(0)
+        });
+        let mut ui = UiState::default();
+        draw_at(&app, &mut ui, 120, 40);
+        let p = &mut ui.review;
+        let row_y =
+            |p: &ReviewPanes, line: usize| p.summary.y + u16::try_from(line - p.offset).unwrap();
+        let x = p.summary.x + 2;
+        let first = row_y(p, p.first_row);
+        assert_eq!(
+            p.mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, first)),
+            Some(ReviewMouse::Select(0))
+        );
+        let commit = row_y(p, p.first_row - 2);
+        assert_eq!(
+            p.mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, commit)),
+            None
+        );
+        let (dx, dy) = (p.diff.x + 1, p.diff.y + 1);
+        assert_eq!(
+            p.mouse(mouse(MouseEventKind::ScrollUp, dx, dy)),
+            Some(ReviewMouse::ScrollDiffTo(0))
+        );
+
+        // Scrolled far past the end: the wheel works from what is shown.
+        let mut long = test_support::review_diff();
+        long.patch = (0..100).map(|i| format!("+line {i}")).collect();
+        let mut view = test_support::review_selected(0);
+        view.diff = Load::Ready(long);
+        view.selected = None;
+        view.excerpt = None;
+        view.scroll = 10_000;
+        app.mode = Mode::Review(view);
+        let mut ui = UiState::default();
+        draw_at(&app, &mut ui, 120, 40);
+        let p = &mut ui.review;
+        let end = 100 - usize::from(p.diff.height);
+        let (dx, dy) = (p.diff.x + 1, p.diff.y + 1);
+        assert_eq!(
+            p.mouse(mouse(MouseEventKind::ScrollDown, dx, dy)),
+            Some(ReviewMouse::ScrollDiffTo(end))
+        );
+        assert_eq!(
+            p.mouse(mouse(MouseEventKind::ScrollUp, dx, dy)),
+            Some(ReviewMouse::ScrollDiffTo(end - 3))
+        );
+
+        let mut diff = test_support::review_diff();
+        diff.semantic.entities = (0..40)
+            .map(|i| crate::semantic::EntityDiff {
+                name: format!("entity_{i:02}"),
+                ..diff.semantic.entities[0].clone()
+            })
+            .collect();
+        let mut view = test_support::review_selected(0);
+        view.diff = Load::Ready(diff);
+        view.selected = None;
+        view.excerpt = None;
+        app.mode = Mode::Review(view);
+        let mut ui = UiState::default();
+        draw_at(&app, &mut ui, 60, 20);
+        let p = &mut ui.review;
+        let before = p.offset;
+        let (sx, sy) = (p.summary.x + 1, p.summary.y + 1);
+        assert_eq!(p.mouse(mouse(MouseEventKind::ScrollDown, sx, sy)), None);
+        assert_eq!(p.offset, before + 3);
     }
 
     #[test]
