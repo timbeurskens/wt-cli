@@ -44,8 +44,8 @@ key hints at the bottom.
   diff against the base branch. Accept, follow up, dismiss or discard each
   one without leaving the keyboard.
 - **Semantic diffs**: the review view and `wt diff` list the functions,
-  types and sections that changed (via sem-core), mark formatting-only
-  edits, and `{` / `}` jump between them.
+  types and sections that changed (via sem-core), mark cosmetic edits
+  (whitespace, layout, comments), and `{` / `}` jump between them.
 - **Merge between worktrees** (`m`, `wt merge`): land a worktree's branch in
   another worktree locally — merge commit, fast-forward or squash. Works in
   repositories without any remote; conflicts are rolled back.
@@ -155,7 +155,7 @@ cancels; after an earlier run, `Tab` moves to the session choice, where
 last one. In the merge dialog, `j` / `k` (or `1`–`9`) pick the target,
 `s` cycles the merge style and `Enter` merges. In the review view: `j` /
 `k`, `Space` / `PgDn`, `g` / `G` scroll; `{` / `}` jump to the previous /
-next changed function or type; `n` / `p` (or `Tab`) move through
+next changed entity (function, type, section); `n` / `p` (or `Tab`) move through
 the queue; `a` accepts, `m` merges into a chosen worktree, `c` follows up,
 `C` opens the session, `o` opens the editor, `x` dismisses, `d` discards,
 `r` reloads and `Esc` closes.
@@ -178,7 +178,7 @@ purpose as well.
 | `wt path <query>` | Print a worktree's path, e.g. `code "$(wt path login)"`. |
 | `wt set [<query>] [--purpose …] [--state …] [--tag <t>]… [--clear-tags] [--link …] [--clear-link] [--pin \| --unpin] [--notes <text>\|-]` | Update metadata; defaults to the worktree you are in. `--notes -` reads stdin. |
 | `wt show [<query>]` | Details: purpose, state, tags, link, status, recent commits, the latest Claude run, notes. |
-| `wt diff [<query>] [--base <ref>] [--json]` | Which functions, types and sections a worktree changed since its base (committed, uncommitted and untracked), formatting-only edits marked. `--json` for scripts and agents. |
+| `wt diff [<query>] [--base <ref>] [--json]` | Which functions, types and sections a worktree changed since its base (committed, uncommitted and untracked), cosmetic edits marked. `--json` for scripts and agents. |
 | `wt rm <query> [--force] [--delete-branch]` (alias `remove`) | Remove a worktree and its metadata (never the main worktree). |
 | `wt prune` | `git worktree prune`, then drop metadata of worktrees that no longer exist. |
 | `wt merge [<query>] [--into <query>] [--style merge\|ff\|squash] [--commit] [-m/--message <msg>]` | Merge a worktree's branch (default: the current one) into another worktree (default: the one with the base branch, else the main worktree). `--commit` commits uncommitted changes first. Marks the worktree `done`. |

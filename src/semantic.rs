@@ -24,7 +24,7 @@ pub enum ChangeKind {
     Added,
     Modified,
     Deleted,
-    /// Same entity, other file.
+    /// Same entity, other file or other parent in the same file.
     Moved,
     /// Same entity, other name.
     Renamed,

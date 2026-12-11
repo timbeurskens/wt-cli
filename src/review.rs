@@ -113,7 +113,7 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
     Ok(diff)
 }
 
-/// For each entity whose logic changed (formatting-only edits are skipped),
+/// For each entity whose logic changed (cosmetic edits are skipped),
 /// the index in `patch` of the first hunk header (`@@`) of its file that
 /// overlaps it — its new lines, or its old lines once deleted. Sorted,
 /// without duplicates.
