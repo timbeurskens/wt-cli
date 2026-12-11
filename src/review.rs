@@ -3,11 +3,14 @@
 //!
 //! Local-only repositories accept by merging instead; see [`crate::merge`].
 
+use std::ops::Range;
 use std::path::Path;
+
+use rayon::prelude::*;
 
 use crate::compose::Writer;
 use crate::git::{CommitInfo, Repo};
-use crate::semantic::{ChangeKind, EntityDiff, SemanticSummary};
+use crate::semantic::{ChangeKind, EntityDiff, SemanticSummary, SummaryRow};
 use crate::{github, semantic, sync};
 
 /// Longest patch kept for display, in lines.
@@ -22,9 +25,8 @@ pub struct ReviewDiff {
     pub base: String,
     /// Commits on the branch since the merge base, newest first.
     pub commits: Vec<CommitInfo>,
-    /// Untracked files (not part of `patch`).
     pub untracked: Vec<String>,
-    /// Unified diff of tracked files: merge base → working tree.
+    /// The line diff: merge base → working tree, untracked files as added.
     pub patch: Vec<String>,
     /// `patch` was cut at [`MAX_DIFF_LINES`].
     pub truncated: bool,
@@ -35,6 +37,37 @@ pub struct ReviewDiff {
     pub semantic: SemanticSummary,
     /// `patch` indices of the hunks where changed entities start, sorted.
     pub anchors: Vec<usize>,
+    /// Where each file's part of `patch` lies, in patch order.
+    pub sections: Vec<PatchFile>,
+}
+
+/// One file's part of a line diff.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PatchFile {
+    pub old_path: String,
+    pub path: String,
+    /// Its lines in `patch`: header, then hunks.
+    pub lines: Range<usize>,
+    pub hunks: Vec<PatchHunk>,
+}
+
+/// One hunk of a [`PatchFile`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PatchHunk {
+    /// Its lines in `patch`, from the `@@` line on.
+    pub lines: Range<usize>,
+    /// `(start, count)` of the old and the new side.
+    pub old: (usize, usize),
+    pub new: (usize, usize),
+}
+
+/// The part of a line diff one change-summary row covers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Excerpt {
+    /// Sorted, non-overlapping ranges of `patch` lines.
+    pub ranges: Vec<Range<usize>>,
+    /// Total number of lines in `ranges`.
+    pub lines: usize,
 }
 
 impl ReviewDiff {
@@ -94,14 +127,41 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
             )
         },
     );
-    let mut diff = parse_patch(&patch_text?);
-    diff.base = label;
-    diff.commits = commits?;
-    diff.untracked = untracked?
+    let untracked: Vec<String> = untracked?
         .split('\0')
         .filter(|f| !f.is_empty())
         .map(str::to_owned)
         .collect();
+    let mut patch_text = patch_text?;
+    let shown = &untracked[..untracked.len().min(semantic::MAX_FILES)];
+    let added: Vec<Option<String>> = shown
+        .par_iter()
+        .map(|file| {
+            // Exit status 1 means "differs"; a file git cannot read is left out.
+            git.run_accepting(
+                [
+                    "diff",
+                    "--no-index",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "--",
+                    "/dev/null",
+                    file,
+                ],
+                &[1],
+            )
+            .ok()
+        })
+        .collect();
+    patch_text.extend(added.into_iter().flatten());
+    let mut diff = parse_patch(&patch_text);
+    diff.truncated |= shown.len() < untracked.len();
+    diff.base = label;
+    diff.commits = commits?;
+    diff.untracked = untracked;
     // A summary that cannot be made never costs the review its line diff.
     diff.semantic = semantic::load(&git, from.as_deref(), &diff.untracked).unwrap_or_else(|e| {
         SemanticSummary {
@@ -109,7 +169,7 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
             ..SemanticSummary::default()
         }
     });
-    diff.anchors = anchors(&diff.patch, &diff.semantic.entities);
+    diff.anchors = anchors(&diff.sections, &diff.semantic.entities);
     Ok(diff)
 }
 
@@ -117,53 +177,83 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
 /// the index in `patch` of the first hunk header (`@@`) of its file that
 /// overlaps it — its new lines, or its old lines once deleted. Sorted,
 /// without duplicates.
-pub fn anchors(patch: &[String], entities: &[EntityDiff]) -> Vec<usize> {
-    struct Hunk<'a> {
-        file: &'a str,
-        index: usize,
-        old: (usize, usize),
-        new: (usize, usize),
-    }
-    let overlaps = |(start, count): (usize, usize), (a, b): (usize, usize)| {
-        start <= b && a < start + count.max(1)
-    };
-    let mut hunks = Vec::new();
-    let mut file = "";
-    // File names only come from the header lines before a file's first hunk:
-    // a removed line can look like `--- a/…` too.
-    let mut in_header = false;
-    for (index, line) in patch.iter().enumerate() {
-        if line.starts_with("diff --git ") {
-            in_header = true;
-        } else if let Some(path) = line.strip_prefix("--- a/").filter(|_| in_header) {
-            file = path;
-        } else if let Some(path) = line.strip_prefix("+++ b/").filter(|_| in_header) {
-            file = path;
-        } else if let Some((old, new)) = hunk_ranges(line) {
-            in_header = false;
-            hunks.push(Hunk {
-                file,
-                index,
-                old,
-                new,
-            });
-        }
-    }
+pub fn anchors(sections: &[PatchFile], entities: &[EntityDiff]) -> Vec<usize> {
     let mut out: Vec<usize> = entities
         .iter()
         .filter(|e| !e.cosmetic)
         .filter_map(|e| {
             let deleted = e.change == ChangeKind::Deleted;
             let range = if deleted { e.old_lines? } else { e.lines? };
-            hunks
+            sections
                 .iter()
-                .find(|h| h.file == e.file && overlaps(if deleted { h.old } else { h.new }, range))
-                .map(|h| h.index)
+                .filter(|s| s.path == e.file)
+                .flat_map(|s| &s.hunks)
+                .find(|h| overlaps(if deleted { h.old } else { h.new }, range))
+                .map(|h| h.lines.start)
         })
         .collect();
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// A hunk side `(start, count)` touches the line range `(a, b)`.
+fn overlaps((start, count): (usize, usize), (a, b): (usize, usize)) -> bool {
+    start <= b && a < start + count.max(1)
+}
+
+/// The part of `diff.patch` that `row` covers: a file's whole section, or
+/// the hunks an entity overlaps (new lines in its file, old lines in its old
+/// file) under their files' headers. Empty when `patch` has none of it.
+pub fn excerpt(diff: &ReviewDiff, row: SummaryRow) -> Excerpt {
+    let summary = &diff.semantic;
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    match row {
+        SummaryRow::File(i) => {
+            if let Some(file) = summary.files.get(i) {
+                ranges.extend(
+                    diff.sections
+                        .iter()
+                        .filter(|s| s.path == file.path)
+                        .map(|s| s.lines.clone()),
+                );
+            }
+        }
+        SummaryRow::Entity(i) => {
+            if let Some(e) = summary.entities.get(i) {
+                let old_file = e.old_file.as_deref().unwrap_or(&e.file);
+                for section in &diff.sections {
+                    let mut chosen = section.hunks.iter().filter(|h| {
+                        let new =
+                            section.path == e.file && e.lines.is_some_and(|r| overlaps(h.new, r));
+                        let old = section.old_path == old_file
+                            && e.old_lines.is_some_and(|r| overlaps(h.old, r));
+                        new || old
+                    });
+                    if let Some(first) = chosen.next() {
+                        let header_end = section
+                            .hunks
+                            .first()
+                            .map_or(first.lines.start, |h| h.lines.start);
+                        ranges.push(section.lines.start..header_end);
+                        ranges.push(first.lines.clone());
+                        ranges.extend(chosen.map(|h| h.lines.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    Excerpt {
+        lines: merged.iter().map(ExactSizeIterator::len).sum(),
+        ranges: merged,
+    }
 }
 
 /// `(start, count)` of the old and new side of a `@@ -a,b +c,d @@` line.
@@ -196,7 +286,62 @@ pub fn parse_patch(text: &str) -> ReviewDiff {
             diff.truncated = true;
         }
     }
+    diff.sections = sections(&diff.patch);
     diff
+}
+
+/// Index `patch` by file and hunk.
+fn sections(patch: &[String]) -> Vec<PatchFile> {
+    let mut out: Vec<PatchFile> = Vec::new();
+    // Paths only come from the header lines before a file's first hunk: a
+    // removed line can look like `--- a/…` too.
+    let mut in_header = false;
+    for (index, line) in patch.iter().enumerate() {
+        if let Some(paths) = line.strip_prefix("diff --git a/") {
+            // Spaces make this ambiguous; `---`/`+++` below override it.
+            let (old, new) = paths.rsplit_once(" b/").unwrap_or((paths, paths));
+            if let Some(last) = out.last_mut() {
+                last.lines.end = index;
+            }
+            out.push(PatchFile {
+                old_path: old.to_owned(),
+                path: new.to_owned(),
+                lines: index..index + 1,
+                hunks: Vec::new(),
+            });
+            in_header = true;
+            continue;
+        }
+        let Some(file) = out.last_mut() else {
+            continue;
+        };
+        if let Some(path) = line.strip_prefix("--- a/").filter(|_| in_header) {
+            path.clone_into(&mut file.old_path);
+        } else if let Some(path) = line.strip_prefix("+++ b/").filter(|_| in_header) {
+            path.clone_into(&mut file.path);
+        } else if let Some((old, new)) = hunk_ranges(line) {
+            in_header = false;
+            if let Some(hunk) = file.hunks.last_mut() {
+                hunk.lines.end = index;
+            }
+            file.hunks.push(PatchHunk {
+                lines: index..index + 1,
+                old,
+                new,
+            });
+        }
+    }
+    let end = patch.len();
+    if let Some(file) = out.last_mut() {
+        file.lines.end = end;
+    }
+    for file in &mut out {
+        let file_end = file.lines.end;
+        if let Some(hunk) = file.hunks.last_mut() {
+            hunk.lines.end = file_end;
+        }
+    }
+    out
 }
 
 // ----------------------------------------------------------- publishing
@@ -530,15 +675,167 @@ diff --git a/b.rs b/b.rs
         assert!(!repo.status(&root).unwrap().is_clean(), "nothing committed");
     }
 
+    /// A modified file with two hunks, a deleted file, a renamed file and a
+    /// binary file whose name has a space.
+    const INDEXED: &str = "diff --git a/src/a.rs b/src/a.rs
+index 1..2 100644
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,3 +1,3 @@
+-x
++y
+ z
+@@ -10,4 +10,5 @@
+ a
+-b
++c
++d
+diff --git a/old.rs b/old.rs
+deleted file mode 100644
+--- a/old.rs
++++ /dev/null
+@@ -1,2 +0,0 @@
+--- a/looks-like-a-header
+-gone
+diff --git a/from.rs b/to.rs
+similarity index 90%
+rename from from.rs
+rename to to.rs
+--- a/from.rs
++++ b/to.rs
+@@ -5,3 +5,3 @@
+-p
++q
+diff --git a/my logo.png b/my logo.png
+Binary files a/my logo.png and b/my logo.png differ
+";
+
+    fn indexed() -> ReviewDiff {
+        let mut diff = parse_patch(INDEXED);
+        let file = |path: &str| semantic::ChangedFile {
+            path: path.into(),
+            ..semantic::ChangedFile::default()
+        };
+        diff.semantic.files = vec![
+            file("my logo.png"),
+            file("old.rs"),
+            file("src/a.rs"),
+            file("to.rs"),
+        ];
+        diff
+    }
+
+    fn with_entity(mut diff: ReviewDiff, entity: EntityDiff) -> ReviewDiff {
+        diff.semantic.entities = vec![entity];
+        diff
+    }
+
+    fn entity_at(
+        file: &str,
+        lines: Option<(usize, usize)>,
+        old_file: Option<&str>,
+        old_lines: Option<(usize, usize)>,
+    ) -> EntityDiff {
+        EntityDiff {
+            file: file.into(),
+            kind: "function".into(),
+            name: "f".into(),
+            change: ChangeKind::Modified,
+            from: None,
+            old_file: old_file.map(Into::into),
+            cosmetic: false,
+            lines,
+            old_lines,
+        }
+    }
+
+    #[test]
+    fn parse_patch_indexes_files_and_hunks() {
+        let d = parse_patch(INDEXED);
+        let sections: Vec<_> = d
+            .sections
+            .iter()
+            .map(|s| (s.old_path.as_str(), s.path.as_str(), s.hunks.len()))
+            .collect();
+        assert_eq!(
+            sections,
+            [
+                ("src/a.rs", "src/a.rs", 2),
+                ("old.rs", "old.rs", 1),
+                ("from.rs", "to.rs", 1),
+                ("my logo.png", "my logo.png", 0),
+            ]
+        );
+        let starts: Vec<usize> = d.sections.iter().map(|s| s.lines.start).collect();
+        assert_eq!(starts, [0, 13, 20, 29]);
+        let ends: Vec<usize> = d.sections.iter().map(|s| s.lines.end).collect();
+        assert_eq!(ends, [13, 20, 29, 31]);
+        let a = &d.sections[0];
+        assert_eq!(a.hunks[0].lines, 4..8);
+        assert_eq!((a.hunks[1].old, a.hunks[1].new), ((10, 4), (10, 5)));
+        assert_eq!(a.hunks[1].lines, 8..13);
+    }
+
+    #[test]
+    // One range is exactly what a file's excerpt is.
+    #[allow(clippy::single_range_in_vec_init)]
+    fn excerpt_of_a_file_is_its_whole_section() {
+        let d = indexed();
+        assert_eq!(
+            excerpt(&d, SummaryRow::File(2)),
+            Excerpt {
+                ranges: vec![0..13],
+                lines: 13
+            }
+        );
+        assert_eq!(excerpt(&d, SummaryRow::File(0)).ranges, [29..31]);
+    }
+
+    #[test]
+    fn excerpt_of_an_entity_is_its_overlapping_hunks_under_the_file_header() {
+        let d = with_entity(indexed(), entity_at("src/a.rs", Some((11, 12)), None, None));
+        assert_eq!(
+            excerpt(&d, SummaryRow::Entity(0)),
+            Excerpt {
+                ranges: vec![0..4, 8..13],
+                lines: 9
+            }
+        );
+    }
+
+    #[test]
+    fn moved_entity_shows_both_sides() {
+        let d = with_entity(
+            indexed(),
+            entity_at("to.rs", Some((5, 6)), Some("src/a.rs"), Some((1, 2))),
+        );
+        assert_eq!(excerpt(&d, SummaryRow::Entity(0)).ranges, [0..8, 20..29]);
+    }
+
+    #[test]
+    fn deleted_entity_uses_its_old_range() {
+        let d = with_entity(indexed(), entity_at("src/a.rs", None, None, Some((10, 12))));
+        assert_eq!(excerpt(&d, SummaryRow::Entity(0)).ranges, [0..4, 8..13]);
+    }
+
+    #[test]
+    fn entity_without_lines_in_the_patch_gives_an_empty_excerpt() {
+        let d = with_entity(
+            indexed(),
+            entity_at("src/none.rs", Some((1, 3)), None, None),
+        );
+        assert_eq!(excerpt(&d, SummaryRow::Entity(0)), Excerpt::default());
+    }
+
     #[test]
     fn anchors_point_at_the_hunk_of_each_logic_change() {
-        let patch = parse_patch(
+        let sections = parse_patch(
             "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
              @@ -1,3 +1,3 @@\n-x\n+y\n@@ -9,3 +9,3 @@\n-x\n+y\n\
              diff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ /dev/null\n\
              @@ -1,3 +0,0 @@\n-z\n",
         )
-        .patch;
+        .sections;
         let entity = |file: &str, name: &str, change, cosmetic, lines, old_lines| EntityDiff {
             file: file.into(),
             kind: "function".into(),
@@ -592,7 +889,7 @@ diff --git a/b.rs b/b.rs
                 None,
             ),
         ];
-        assert_eq!(anchors(&patch, &entities), [3, 6, 12]);
+        assert_eq!(anchors(&sections, &entities), [3, 6, 12]);
     }
 
     #[test]
@@ -634,7 +931,14 @@ diff --git a/b.rs b/b.rs
         assert_eq!(d.commits.len(), 1);
         assert_eq!(d.commits[0].subject, "add b");
         assert_eq!(d.untracked, ["new.txt"]);
-        assert_eq!((d.files, d.added, d.removed), (2, 2, 1));
+        assert_eq!((d.files, d.added, d.removed), (3, 3, 1));
+        assert!(
+            d.patch.iter().any(|l| l == "+++ b/new.txt"),
+            "{:?}",
+            d.patch
+        );
+        assert!(d.patch.iter().any(|l| l == "+n"), "{:?}", d.patch);
+        assert_eq!(git(&root, &["diff", "--cached", "--name-only"]).trim(), "");
         assert!(!d.is_empty());
         assert!(
             d.semantic
@@ -648,10 +952,30 @@ diff --git a/b.rs b/b.rs
         let d = load(&repo, &root, None).unwrap();
         assert_eq!(d.base, "HEAD");
         assert_eq!(d.commits, Vec::new());
-        assert_eq!(d.files, 1, "only the uncommitted change");
+        assert_eq!(d.files, 2, "only the uncommitted and untracked changes");
 
         let d = load(&repo, &root, Some("no-such-ref")).unwrap();
         assert_eq!(d.base, "HEAD", "unusable base falls back to HEAD");
         assert!(!has_remote(&repo));
+    }
+
+    #[test]
+    fn untracked_line_diffs_are_capped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("README"), "r\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        for i in 0..=semantic::MAX_FILES {
+            std::fs::write(root.join(format!("f{i:03}.txt")), "x\n").unwrap();
+        }
+        let repo = Repo::discover(&root).unwrap();
+
+        let d = load(&repo, &root, None).unwrap();
+        assert!(d.truncated);
+        assert!(d.patch.iter().any(|l| l == "+++ b/f000.txt"));
+        let last = format!("+++ b/f{:03}.txt", semantic::MAX_FILES);
+        assert!(!d.patch.contains(&last));
     }
 }
