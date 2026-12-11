@@ -1,5 +1,6 @@
-//! Terminal lifecycle: raw mode, alternate screen, bracketed paste and focus
-//! events on stdout, restored on drop *and* on panic.
+//! Terminal lifecycle: raw mode, alternate screen, bracketed paste, focus
+//! events and (on request) mouse capture on stdout, restored on drop *and*
+//! on panic.
 
 use std::io::{self, Stdout, Write};
 use std::sync::Once;
@@ -7,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -31,6 +33,8 @@ pub type Term = Terminal<CrosstermBackend<Stdout>>;
 pub struct Tui {
     terminal: Term,
     active: bool,
+    /// Mouse capture is wanted (kept across suspend and resume).
+    mouse: bool,
 }
 
 impl Tui {
@@ -41,6 +45,7 @@ impl Tui {
         let mut tui = Self {
             terminal,
             active: false,
+            mouse: false,
         };
         tui.resume()?;
         Ok(tui)
@@ -49,6 +54,23 @@ impl Tui {
     /// The underlying ratatui terminal (for drawing).
     pub fn terminal(&mut self) -> &mut Term {
         &mut self.terminal
+    }
+
+    /// Turn mouse capture on or off. While it is on the terminal's own
+    /// text selection needs a modifier key, so it is only on where the UI
+    /// uses the mouse.
+    pub fn set_mouse(&mut self, on: bool) -> io::Result<()> {
+        if self.mouse != on {
+            self.mouse = on;
+            if self.active {
+                if on {
+                    execute!(io::stdout(), EnableMouseCapture)?;
+                } else {
+                    execute!(io::stdout(), DisableMouseCapture)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Leave TUI mode so a child process can use the terminal normally.
@@ -67,6 +89,9 @@ impl Tui {
         if !self.active {
             enter()?;
             self.active = true;
+            if self.mouse {
+                execute!(io::stdout(), EnableMouseCapture)?;
+            }
             // `Terminal::clear` would query the cursor position (DSR), which
             // fails on terminals that never answer it. `resize` clears the
             // screen and resets the back buffer without that round trip.
@@ -115,6 +140,7 @@ pub fn restore() -> io::Result<()> {
     ACTIVE.store(false, Ordering::SeqCst);
     let mut out = io::stdout();
     let steps = [
+        execute!(out, DisableMouseCapture),
         execute!(out, DisableFocusChange),
         execute!(out, DisableBracketedPaste),
         execute!(out, LeaveAlternateScreen),

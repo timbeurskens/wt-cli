@@ -120,6 +120,7 @@ impl Runtime {
 
     fn draw(&mut self) -> io::Result<()> {
         let Self { app, tui, ui, .. } = self;
+        tui.set_mouse(app.wants_mouse())?;
         tui.terminal().draw(|frame| ui::draw(frame, app, ui))?;
         Ok(())
     }
@@ -131,6 +132,14 @@ impl Runtime {
                 self.app.handle_key(key)
             }
             Event::Paste(text) => self.app.handle_paste(&text),
+            Event::Mouse(mouse) if self.app.wants_mouse() => {
+                let effects = match self.ui.review.mouse(mouse) {
+                    Some(action) => self.app.handle_mouse(action),
+                    None => Vec::new(),
+                };
+                self.run_effects(effects)?;
+                return Ok(true);
+            }
             Event::FocusGained => self.app.handle_msg(Msg::FocusGained),
             Event::Resize(..) => Vec::new(),
             _ => return Ok(false),

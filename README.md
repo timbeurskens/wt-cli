@@ -157,7 +157,10 @@ last one. In the merge dialog, `j` / `k` (or `1`–`9`) pick the target,
 `k` select a file or entity in the change summary and show its line diff,
 `Esc` shows the whole line diff again; `Space` / `PgDn`, `PgUp`, `g` / `G`
 scroll the line diff; `{` / `}` select the previous / next changed entity
-(function, type, section); `n` / `p` (or `Tab`) move through the queue; `a` accepts, `m` merges into a chosen worktree, `c` follows up,
+(function, type, section); a click selects a row and the mouse wheel
+scrolls the pane under the pointer (while the review is open `wt` captures
+the mouse; hold Shift — Option in iTerm2 — to select text); `n` / `p` (or
+`Tab`) move through the queue; `a` accepts, `m` merges into a chosen worktree, `c` follows up,
 `C` opens the session, `o` opens the editor, `x` dismisses, `d` discards,
 `r` reloads and `Esc` closes (once nothing is selected).
 

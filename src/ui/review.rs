@@ -3,14 +3,15 @@
 
 use std::borrow::Cow;
 
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
 use super::{WIDE_LAYOUT_MIN_WIDTH, detail, fitting_hints, hint_line, theme, truncate};
-use crate::app::{App, RESULT_LINES, ReviewView};
+use crate::app::{App, RESULT_LINES, ReviewMouse, ReviewView};
 use crate::claude;
 use crate::model::{Load, WorktreeKey};
 use crate::review::ReviewDiff;
@@ -33,6 +34,39 @@ pub struct ReviewPanes {
     pub followed: Option<usize>,
     /// Review entry the offset belongs to.
     pub entry: Option<WorktreeKey>,
+}
+
+/// Lines one wheel notch scrolls.
+const WHEEL_LINES: usize = 3;
+
+impl ReviewPanes {
+    /// Hit-test a mouse event against the last frame: a left click on a
+    /// change-summary row selects it, the wheel scrolls the pane under the
+    /// pointer (the summary pane right here, the diff pane through `App`).
+    pub fn mouse(&mut self, event: MouseEvent) -> Option<ReviewMouse> {
+        let at = Position::new(event.column, event.row);
+        let in_summary = self.summary.contains(at);
+        let in_diff = self.diff.contains(at);
+        let notch = isize::try_from(WHEEL_LINES).unwrap_or(isize::MAX);
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) if in_summary => {
+                let line = self.offset + usize::from(event.row - self.summary.y);
+                let row = line.checked_sub(self.first_row)?;
+                (row < self.rows).then_some(ReviewMouse::Select(row))
+            }
+            MouseEventKind::ScrollDown if in_summary => {
+                self.offset += WHEEL_LINES;
+                None
+            }
+            MouseEventKind::ScrollUp if in_summary => {
+                self.offset = self.offset.saturating_sub(WHEEL_LINES);
+                None
+            }
+            MouseEventKind::ScrollDown if in_diff => Some(ReviewMouse::ScrollDiff(notch)),
+            MouseEventKind::ScrollUp if in_diff => Some(ReviewMouse::ScrollDiff(-notch)),
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn render(

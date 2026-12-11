@@ -24,7 +24,9 @@ pub use form::{
     ClaudeField, ClaudeForm, Input, MetaField, MetaForm, NewField, NewForm, SwitchForm,
 };
 pub use keymap::{Action, BINDINGS, Binding};
-pub use review::{GithubState, MergeForm, MergeTarget, RESULT_LINES, REVIEW_PAGE, ReviewView};
+pub use review::{
+    GithubState, MergeForm, MergeTarget, RESULT_LINES, REVIEW_PAGE, ReviewMouse, ReviewView,
+};
 
 use crate::claude::{self, ClaudeRun, Resume, RunState};
 use crate::config::{Config, PathContext, render_worktree_path};
@@ -3951,6 +3953,42 @@ mod tests {
         feed_diff(&mut app, gone);
         assert_eq!(review(&app).selected, None);
         assert_eq!(review(&app).excerpt, None);
+    }
+
+    #[test]
+    fn mouse_selects_and_scrolls_in_the_review() {
+        let mut app = loaded_review();
+        app.handle_mouse(ReviewMouse::Select(2));
+        assert_eq!(review(&app).selected, Some(2));
+        assert!(review(&app).excerpt.is_some());
+        app.handle_mouse(ReviewMouse::Select(99));
+        assert_eq!(review(&app).selected, Some(2), "out of range is ignored");
+        app.handle_mouse(ReviewMouse::ScrollDiff(-3));
+        assert_eq!(review(&app).scroll, 0);
+        app.handle_mouse(ReviewMouse::ScrollDiff(3));
+        assert_eq!(review(&app).scroll, 3);
+        app.handle_mouse(ReviewMouse::ScrollDiff(10_000));
+        assert_eq!(review(&app).scroll, app.review_max_scroll(review(&app)));
+    }
+
+    #[test]
+    fn mouse_is_wanted_only_in_the_review_view() {
+        let mut app = review_app();
+        assert!(!app.wants_mouse());
+        assert_empty(&app.handle_mouse(ReviewMouse::Select(0)));
+        ch(&mut app, 'R');
+        assert!(app.wants_mouse());
+        ch(&mut app, 'd');
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
+        assert!(
+            !app.wants_mouse(),
+            "dialogs over the review are keyboard-only"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(app.wants_mouse());
+        ch(&mut app, 'c');
+        assert!(matches!(app.mode, Mode::ClaudePrompt(_)));
+        assert!(!app.wants_mouse());
     }
 
     #[test]

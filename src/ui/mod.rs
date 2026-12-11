@@ -1555,6 +1555,76 @@ mod tests {
     }
 
     #[test]
+    fn review_panes_map_clicks_and_wheel() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        use crate::app::{ReviewMouse, ReviewView};
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let draw_at = |app: &App, ui: &mut UiState, w, h| {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| draw(f, app, ui)).unwrap();
+        };
+        let mut app = test_support::app_with_claude();
+        app.mode = Mode::Review(ReviewView {
+            selected: None,
+            excerpt: None,
+            ..test_support::review_selected(0)
+        });
+        let mut ui = UiState::default();
+        draw_at(&app, &mut ui, 120, 40);
+        let p = &mut ui.review;
+        let row_y =
+            |p: &ReviewPanes, line: usize| p.summary.y + u16::try_from(line - p.offset).unwrap();
+        let x = p.summary.x + 2;
+        let first = row_y(p, p.first_row);
+        assert_eq!(
+            p.mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, first)),
+            Some(ReviewMouse::Select(0))
+        );
+        let commit = row_y(p, p.first_row - 2);
+        assert_eq!(
+            p.mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, commit)),
+            None
+        );
+        let (dx, dy) = (p.diff.x + 1, p.diff.y + 1);
+        assert_eq!(
+            p.mouse(mouse(MouseEventKind::ScrollDown, dx, dy)),
+            Some(ReviewMouse::ScrollDiff(3))
+        );
+        assert_eq!(
+            p.mouse(mouse(MouseEventKind::ScrollUp, dx, dy)),
+            Some(ReviewMouse::ScrollDiff(-3))
+        );
+
+        let mut diff = test_support::review_diff();
+        diff.semantic.entities = (0..40)
+            .map(|i| crate::semantic::EntityDiff {
+                name: format!("entity_{i:02}"),
+                ..diff.semantic.entities[0].clone()
+            })
+            .collect();
+        let mut view = test_support::review_selected(0);
+        view.diff = Load::Ready(diff);
+        view.selected = None;
+        view.excerpt = None;
+        app.mode = Mode::Review(view);
+        let mut ui = UiState::default();
+        draw_at(&app, &mut ui, 60, 20);
+        let p = &mut ui.review;
+        let before = p.offset;
+        let (sx, sy) = (p.summary.x + 1, p.summary.y + 1);
+        assert_eq!(p.mouse(mouse(MouseEventKind::ScrollDown, sx, sy)), None);
+        assert_eq!(p.offset, before + 3);
+    }
+
+    #[test]
     fn merge_dialog_lists_targets_style_and_warnings() {
         let mut app = test_support::app();
         app.mode = Mode::MergeInto(test_support::merge_form());

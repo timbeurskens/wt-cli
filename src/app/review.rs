@@ -94,7 +94,41 @@ impl ReviewView {
     }
 }
 
+/// What a mouse event in the review view asks for (hit-testing is the
+/// renderer's job, see `ui::ReviewPanes::mouse`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewMouse {
+    /// Select this change-summary row.
+    Select(usize),
+    /// Scroll the diff pane by this many lines.
+    ScrollDiff(isize),
+}
+
 impl App {
+    /// Whether the terminal should report mouse events: only while the
+    /// review view itself has the screen, never under its dialogs.
+    pub fn wants_mouse(&self) -> bool {
+        matches!(self.mode, Mode::Review(_))
+    }
+
+    /// Apply a mouse action to the review view; ignored anywhere else.
+    pub fn handle_mouse(&mut self, action: ReviewMouse) -> Vec<Effect> {
+        let max = match &self.mode {
+            Mode::Review(view) => self.review_max_scroll(view),
+            _ => return Vec::new(),
+        };
+        if let Mode::Review(view) = &mut self.mode {
+            match action {
+                ReviewMouse::Select(row) if row < view.rows().len() => view.select(Some(row)),
+                ReviewMouse::Select(_) => {}
+                ReviewMouse::ScrollDiff(lines) => {
+                    view.scroll = view.scroll.saturating_add_signed(lines).min(max);
+                }
+            }
+        }
+        Vec::new()
+    }
+
     /// Upper bound of the review view's `scroll`: the shown lines plus the
     /// note below them.
     pub fn review_max_scroll(&self, view: &ReviewView) -> usize {
