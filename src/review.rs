@@ -105,7 +105,7 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
     // A summary that cannot be made never costs the review its line diff.
     diff.semantic = semantic::load(&git, from.as_deref(), &diff.untracked).unwrap_or_else(|e| {
         SemanticSummary {
-            skipped: vec![format!("semantic diff unavailable: {e}")],
+            unavailable: Some(format!("semantic diff unavailable: {e}")),
             ..SemanticSummary::default()
         }
     });
@@ -545,6 +545,7 @@ diff --git a/b.rs b/b.rs
             name: name.into(),
             change,
             from: None,
+            old_file: None,
             cosmetic,
             lines,
             old_lines,
@@ -636,7 +637,10 @@ diff --git a/b.rs b/b.rs
         assert_eq!((d.files, d.added, d.removed), (2, 2, 1));
         assert!(!d.is_empty());
         assert!(
-            d.semantic.regions.iter().any(|r| r.file == "a.txt"),
+            d.semantic
+                .files
+                .iter()
+                .any(|f| f.path == "a.txt" && f.regions > 0),
             "{:?}",
             d.semantic
         );

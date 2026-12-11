@@ -22,7 +22,7 @@ use crate::meta::{MergeRecord, WorkState, WorktreeMeta, parse_tags};
 use crate::model::WorktreeKey;
 use crate::review;
 use crate::runtime::{self, RunOptions};
-use crate::semantic::{EntityDiff, Regions, SemanticSummary};
+use crate::semantic::{ChangedFile, EntityDiff, SemanticSummary};
 use crate::shell::{self, Shell};
 use crate::sync::{self, SyncOp};
 use crate::timefmt;
@@ -1063,8 +1063,8 @@ struct DiffJson<'a> {
     worktree: &'a str,
     base: &'a str,
     entities: &'a [EntityDiff],
-    regions: &'a [Regions],
-    skipped: &'a [String],
+    files: &'a [ChangedFile],
+    unavailable: Option<&'a str>,
 }
 
 fn cmd_diff(
@@ -1102,8 +1102,8 @@ fn cmd_diff(
             worktree: &name,
             base: &diff.base,
             entities: &summary.entities,
-            regions: &summary.regions,
-            skipped: &summary.skipped,
+            files: &summary.files,
+            unavailable: summary.unavailable.as_deref(),
         };
         writeln!(out, "{}", serde_json::to_string_pretty(&item)?)?;
     } else {
@@ -1135,7 +1135,7 @@ fn render_diff(name: &str, base: &str, summary: &SemanticSummary) -> String {
             detail.push(changes.join(" "));
         }
         if counts.cosmetic > 0 {
-            detail.push(format!("{} format-only", counts.cosmetic));
+            detail.push(format!("{} cosmetic", counts.cosmetic));
         }
         let _ = write!(
             s,
@@ -1148,14 +1148,18 @@ fn render_diff(name: &str, base: &str, summary: &SemanticSummary) -> String {
             let _ = writeln!(s, " ({})", detail.join(", "));
         }
         for group in summary.by_file() {
-            s.push_str(group.file);
-            if group.regions > 0 {
+            let file = group.file;
+            s.push_str(&file.path);
+            if file.regions > 0 {
                 let _ = write!(
                     s,
                     "  ~{} region{}",
-                    group.regions,
-                    if group.regions == 1 { "" } else { "s" }
+                    file.regions,
+                    if file.regions == 1 { "" } else { "s" }
                 );
+            }
+            if let Some(label) = file.label() {
+                let _ = write!(s, "  ({label})");
             }
             s.push('\n');
             for e in group.entities {
@@ -1167,14 +1171,14 @@ fn render_diff(name: &str, base: &str, summary: &SemanticSummary) -> String {
                     let _ = write!(s, "  {lines}");
                 }
                 if e.cosmetic {
-                    s.push_str("  (format only)");
+                    s.push_str("  (cosmetic)");
                 }
                 s.push('\n');
             }
         }
     }
-    if !summary.skipped.is_empty() {
-        let _ = writeln!(s, "not analysed: {}", summary.skipped.join(", "));
+    if let Some(unavailable) = &summary.unavailable {
+        let _ = writeln!(s, "{unavailable}");
     }
     s
 }

@@ -475,9 +475,11 @@ fn diff_lists_changed_entities_as_text_and_json() {
         "fn keep() -> u32 {\n    2\n}\n\nfn fresh() -> bool {\n    true\n}\n",
     )
     .unwrap();
+    fs::write(wt.join("notes.bin"), [0u8, 1, 2]).unwrap();
 
     let out = fx.ok(&["diff", "feat/x"]);
     assert!(out.contains("feat/x: 2 entities vs main (+1 ~1)"), "{out}");
+    assert!(out.contains("notes.bin  (untracked · binary)"), "{out}");
     assert!(out.contains("lib.rs\n"), "{out}");
     assert!(out.contains("  ~ function keep  L1–3"), "{out}");
     assert!(out.contains("  + function fresh"), "{out}");
@@ -489,6 +491,14 @@ fn diff_lists_changed_entities_as_text_and_json() {
     assert_eq!(v["entities"][0]["change"], "modified");
     assert_eq!(v["entities"][0]["lines"], serde_json::json!([1, 3]));
     assert_eq!(v["entities"][1]["old_lines"], serde_json::Value::Null);
+    let bin = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "notes.bin")
+        .unwrap();
+    assert_eq!(bin["untracked"], true);
+    assert_eq!(bin["not_analysed"], "binary");
 
     let out = fx.ok(&["diff", "main"]);
     assert!(out.contains("no entity-level changes vs main"), "{out}");

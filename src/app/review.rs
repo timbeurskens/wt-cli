@@ -70,14 +70,10 @@ impl App {
                 let entities = if s.is_empty() {
                     0
                 } else {
-                    1 + s.by_file().len() + s.entities.len()
+                    1 + s.files.len() + s.entities.len()
                 };
-                // Summary, commits, untracked, entities, skipped, blank.
-                1 + d.commits.len()
-                    + d.untracked.len()
-                    + entities
-                    + usize::from(!s.skipped.is_empty())
-                    + 1
+                // Summary, commits, change summary, unavailable note, blank.
+                1 + d.commits.len() + entities + usize::from(s.unavailable.is_some()) + 1
             }
             _ => 1,
         };

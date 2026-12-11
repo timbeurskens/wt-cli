@@ -42,6 +42,9 @@ pub struct EntityDiff {
     pub change: ChangeKind,
     /// Old name of a renamed entity, old file of a moved one.
     pub from: Option<String>,
+    /// File the old version lives in, when the entity moved to another file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_file: Option<String>,
     /// Only formatting or comments changed.
     pub cosmetic: bool,
     /// 1-based line range in the new version (`None` once deleted).
@@ -50,11 +53,35 @@ pub struct EntityDiff {
     pub old_lines: Option<(usize, usize)>,
 }
 
-/// Changed regions of a file without entities (lockfiles, plain text).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Regions {
-    pub file: String,
-    pub count: usize,
+/// One changed file of a change summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ChangedFile {
+    pub path: String,
+    pub untracked: bool,
+    /// Why the file was not split into entities: `binary`, `too large`, ….
+    pub not_analysed: Option<String>,
+    /// Changed regions outside entities (lockfiles, plain text).
+    pub regions: usize,
+}
+
+impl ChangedFile {
+    /// `untracked`, `binary`, `not analysed (too large)`, joined by ` · `.
+    pub fn label(&self) -> Option<String> {
+        let reason = self.not_analysed.as_deref().map(|r| {
+            if r == "binary" {
+                r.to_owned()
+            } else {
+                format!("not analysed ({r})")
+            }
+        });
+        let parts: Vec<String> = self
+            .untracked
+            .then(|| "untracked".to_owned())
+            .into_iter()
+            .chain(reason)
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
 }
 
 /// Everything that changed, entity by entity.
@@ -62,18 +89,25 @@ pub struct Regions {
 pub struct SemanticSummary {
     /// Sorted by file, then by line.
     pub entities: Vec<EntityDiff>,
-    pub regions: Vec<Regions>,
-    /// Files that were not analysed, with the reason.
-    pub skipped: Vec<String>,
+    /// Every changed file, sorted by path.
+    pub files: Vec<ChangedFile>,
+    /// Why no entities could be computed at all.
+    pub unavailable: Option<String>,
 }
 
 /// The changes of one file, see [`SemanticSummary::by_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileGroup<'a> {
-    pub file: &'a str,
+    pub file: &'a ChangedFile,
     pub entities: &'a [EntityDiff],
-    /// Changed regions outside entities.
-    pub regions: usize,
+}
+
+/// A selectable line of a change summary: indices into
+/// [`SemanticSummary::files`] and [`SemanticSummary::entities`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryRow {
+    File(usize),
+    Entity(usize),
 }
 
 /// Entity counts by kind of change.
@@ -89,39 +123,40 @@ pub struct Counts {
 }
 
 impl SemanticSummary {
-    /// No entities and no changed regions (skipped files do not count).
+    /// No entities and no changed files.
     pub fn is_empty(&self) -> bool {
-        self.entities.is_empty() && self.regions.is_empty()
+        self.entities.is_empty() && self.files.is_empty()
     }
 
-    /// One group per file: files with entities first (in entity order),
-    /// then files that only have changed regions.
+    /// One group per changed file, in file order, with its entities.
     pub fn by_file(&self) -> Vec<FileGroup<'_>> {
-        let regions_of = |file: &str| {
-            self.regions
-                .iter()
-                .find(|r| r.file == file)
-                .map_or(0, |r| r.count)
-        };
-        let mut groups: Vec<FileGroup<'_>> = self
-            .entities
-            .chunk_by(|a, b| a.file == b.file)
-            .map(|entities| FileGroup {
-                file: &entities[0].file,
-                entities,
-                regions: regions_of(&entities[0].file),
+        self.files
+            .iter()
+            .map(|file| FileGroup {
+                file,
+                entities: &self.entities[self.entities_of(&file.path)],
             })
-            .collect();
-        for r in &self.regions {
-            if !self.entities.iter().any(|e| e.file == r.file) {
-                groups.push(FileGroup {
-                    file: &r.file,
-                    entities: &[],
-                    regions: r.count,
-                });
-            }
+            .collect()
+    }
+
+    /// Where `path`'s entities are in `entities` (sorted by file).
+    fn entities_of(&self, path: &str) -> std::ops::Range<usize> {
+        let start = self.entities.partition_point(|e| e.file.as_str() < path);
+        let len = self.entities[start..]
+            .iter()
+            .take_while(|e| e.file == path)
+            .count();
+        start..start + len
+    }
+
+    /// Every file row followed by its entity rows, in [`Self::by_file`] order.
+    pub fn rows(&self) -> Vec<SummaryRow> {
+        let mut rows = Vec::new();
+        for (i, file) in self.files.iter().enumerate() {
+            rows.push(SummaryRow::File(i));
+            rows.extend(self.entities_of(&file.path).map(SummaryRow::Entity));
         }
-        groups
+        rows
     }
 
     pub fn counts(&self) -> Counts {
@@ -193,26 +228,39 @@ pub fn load(git: &Git, from: Option<&str>, untracked: &[String]) -> crate::Resul
             .iter()
             .map(|path| (FileStatus::Added, None, path.clone())),
     );
-    let more = files.len().saturating_sub(MAX_FILES);
-    files.truncate(MAX_FILES);
+    let over: Vec<(String, String)> = files
+        .split_off(MAX_FILES.min(files.len()))
+        .into_iter()
+        .map(|(_, _, path)| (path, format!("over the {MAX_FILES}-file limit")))
+        .collect();
 
-    let read: Vec<Result<FileChange, String>> = files
+    let read: Vec<Result<FileChange, (String, String)>> = files
         .into_par_iter()
         .map(|(status, old, path)| read_change(git, from, status, old, path))
         .collect();
     let mut changes = Vec::new();
-    let mut skipped = Vec::new();
+    let mut refused = Vec::new();
     for change in read {
         match change {
             Ok(change) => changes.push(change),
-            Err(note) => skipped.push(note),
+            Err(refusal) => refused.push(refusal),
         }
     }
-    if more > 0 {
-        skipped.push(format!("{more} more files not analysed"));
-    }
     let mut summary = summarize(&changes);
-    summary.skipped = skipped;
+    summary.files.extend(
+        refused
+            .into_iter()
+            .chain(over)
+            .map(|(path, reason)| ChangedFile {
+                path,
+                not_analysed: Some(reason),
+                ..ChangedFile::default()
+            }),
+    );
+    for file in &mut summary.files {
+        file.untracked = untracked.contains(&file.path);
+    }
+    summary.files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(summary)
 }
 
@@ -245,27 +293,28 @@ fn parse_name_status(listing: &str) -> Vec<(FileStatus, Option<String>, String)>
     files
 }
 
-/// Both versions of one file, or why it is not analysed.
+/// Both versions of one file, or its path and why it is not analysed.
 fn read_change(
     git: &Git,
     from: &str,
     status: FileStatus,
     old: Option<String>,
     path: String,
-) -> Result<FileChange, String> {
+) -> Result<FileChange, (String, String)> {
+    let refuse = |reason: String| (path.clone(), reason);
     let before = if status == FileStatus::Added {
         None
     } else {
         let spec = format!("{from}:{}", old.as_deref().unwrap_or(&path));
         let text = git
             .run(["cat-file", "blob", &spec])
-            .map_err(|e| format!("{path} ({e})"))?;
+            .map_err(|e| refuse(e.to_string()))?;
         if text.len() > MAX_FILE_BYTES {
-            return Err(format!("{path} (too large)"));
+            return Err(refuse("too large".into()));
         }
         // Git::run decodes lossily: a replacement character means binary.
         if text.contains(['\0', '\u{FFFD}']) {
-            return Err(format!("{path} (binary)"));
+            return Err(refuse("binary".into()));
         }
         Some(text)
     };
@@ -274,15 +323,15 @@ fn read_change(
     } else {
         let full = git.dir().join(&path);
         if !std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()) {
-            return Err(format!("{path} (not a file)"));
+            return Err(refuse("not a file".into()));
         }
-        let bytes = std::fs::read(&full).map_err(|e| format!("{path} ({e})"))?;
+        let bytes = std::fs::read(&full).map_err(|e| refuse(e.to_string()))?;
         if bytes.len() > MAX_FILE_BYTES {
-            return Err(format!("{path} (too large)"));
+            return Err(refuse("too large".into()));
         }
         match String::from_utf8(bytes) {
             Ok(text) if !text.contains('\0') => Some(text),
-            _ => return Err(format!("{path} (binary)")),
+            _ => return Err(refuse("binary".into())),
         }
     };
     Ok(FileChange {
@@ -308,29 +357,33 @@ fn summarize_with(
 ) -> SemanticSummary {
     // sem-core guards its parsers, not all of its matching: a panic there
     // must not take the review (or the TUI) down with it.
-    let Ok(diff) = std::panic::catch_unwind(AssertUnwindSafe(|| differ(changes))) else {
-        return SemanticSummary {
-            skipped: vec!["semantic diff unavailable: sem-core panicked".into()],
-            ..SemanticSummary::default()
-        };
+    let mut summary = SemanticSummary {
+        files: changes
+            .iter()
+            .map(|c| ChangedFile {
+                path: c.file_path.clone(),
+                ..ChangedFile::default()
+            })
+            .collect(),
+        ..SemanticSummary::default()
     };
-    let mut summary = SemanticSummary::default();
+    summary.files.sort_by(|a, b| a.path.cmp(&b.path));
+    let Ok(diff) = std::panic::catch_unwind(AssertUnwindSafe(|| differ(changes))) else {
+        summary.unavailable = Some("semantic diff unavailable: sem-core panicked".into());
+        return summary;
+    };
     for change in diff.changes {
         // Blank lines and comments between items.
         if change.entity_type == "orphan" && change.structural_change == Some(false) {
             continue;
         }
         if change.entity_type == "chunk" {
-            match summary
-                .regions
+            if let Some(file) = summary
+                .files
                 .iter_mut()
-                .find(|r| r.file == change.file_path)
+                .find(|f| f.path == change.file_path)
             {
-                Some(regions) => regions.count += 1,
-                None => summary.regions.push(Regions {
-                    file: change.file_path,
-                    count: 1,
-                }),
+                file.regions += 1;
             }
             continue;
         }
@@ -345,6 +398,10 @@ fn summarize_with(
             },
             _ => change.before_content != change.after_content,
         };
+        let old_file = matches!(change.change_type, SemChange::Moved)
+            .then(|| change.old_file_path.clone())
+            .flatten()
+            .filter(|old| *old != change.file_path);
         let (kind, from) = match change.change_type {
             SemChange::Added => (ChangeKind::Added, None),
             SemChange::Modified => (ChangeKind::Modified, None),
@@ -392,6 +449,7 @@ fn summarize_with(
             file: change.file_path,
             change: kind,
             from,
+            old_file,
             cosmetic: change.structural_change == Some(false),
             // For deletions sem repeats the old range here.
             lines: (kind != ChangeKind::Deleted).then_some((change.start_line, change.end_line)),
@@ -444,6 +502,7 @@ mod tests {
             name: "f".into(),
             change,
             from: None,
+            old_file: None,
             cosmetic: false,
             lines,
             old_lines,
@@ -589,14 +648,16 @@ mod tests {
 
     #[test]
     fn a_panicking_differ_becomes_a_note() {
-        let s = summarize_with(&[], |_| panic!("boom"));
+        let s = summarize_with(&[change("a.rs", None, Some("x\n"), Some("y\n"))], |_| {
+            panic!("boom")
+        });
         assert_eq!(
-            s,
-            SemanticSummary {
-                skipped: vec!["semantic diff unavailable: sem-core panicked".into()],
-                ..SemanticSummary::default()
-            }
+            s.unavailable.as_deref(),
+            Some("semantic diff unavailable: sem-core panicked")
         );
+        assert_eq!(s.entities, []);
+        let files: Vec<_> = s.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(files, ["a.rs"]);
     }
 
     #[test]
@@ -627,19 +688,12 @@ mod tests {
             change("notes.txt", None, Some("hello\n"), Some("world\n")),
         ]);
         assert_eq!(s.entities, []);
-        assert_eq!(
-            s.regions,
-            [
-                Regions {
-                    file: "Cargo.lock".into(),
-                    count: 2
-                },
-                Regions {
-                    file: "notes.txt".into(),
-                    count: 1
-                },
-            ]
-        );
+        let regions: Vec<_> = s
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.regions))
+            .collect();
+        assert_eq!(regions, [("Cargo.lock", 2), ("notes.txt", 1)]);
         assert!(!s.is_empty());
         assert!(SemanticSummary::default().is_empty());
     }
@@ -694,7 +748,21 @@ mod tests {
                 ("src/to.rs", "same", ChangeKind::Moved),
             ]
         );
-        assert_eq!(s.skipped, ["logo.png (binary)"]);
+        let files: Vec<_> = s
+            .files
+            .iter()
+            .map(|f| (f.path.as_str(), f.label()))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("logo.png", Some("untracked · binary".into())),
+                ("src/lib.rs", None),
+                ("src/new.rs", Some("untracked".into())),
+                ("src/to.rs", None),
+            ]
+        );
+        assert_eq!(s.entities[3].old_file.as_deref(), Some("src/from.rs"));
     }
 
     #[test]
@@ -722,38 +790,75 @@ mod tests {
             .collect();
         let s = load(&Git::new(&root), Some("HEAD"), &untracked).unwrap();
         assert_eq!(s.entities.len(), MAX_FILES);
-        assert_eq!(s.skipped, ["5 more files not analysed"]);
+        assert_eq!(s.files.len(), MAX_FILES + 5);
+        for file in &s.files[MAX_FILES..] {
+            assert_eq!(
+                file.not_analysed.as_deref(),
+                Some("over the 200-file limit")
+            );
+        }
     }
 
     #[test]
-    fn by_file_groups_entities_then_lists_region_only_files() {
+    fn by_file_follows_the_file_list() {
         let at = |file: &str| EntityDiff {
             file: file.into(),
             ..entity(ChangeKind::Modified, Some((1, 1)), None)
         };
+        let file = |path: &str, regions| ChangedFile {
+            path: path.into(),
+            regions,
+            ..ChangedFile::default()
+        };
         let s = SemanticSummary {
             entities: vec![at("a.rs"), at("a.rs"), at("b.rs")],
-            regions: vec![
-                Regions {
-                    file: "Cargo.lock".into(),
-                    count: 3,
-                },
-                Regions {
-                    file: "b.rs".into(),
-                    count: 1,
-                },
-            ],
-            skipped: Vec::new(),
+            files: vec![file("Cargo.lock", 3), file("a.rs", 0), file("b.rs", 1)],
+            unavailable: None,
         };
         let groups: Vec<_> = s
             .by_file()
             .iter()
-            .map(|g| (g.file, g.entities.len(), g.regions))
+            .map(|g| (g.file.path.as_str(), g.entities.len(), g.file.regions))
             .collect();
         assert_eq!(
             groups,
-            [("a.rs", 2, 0), ("b.rs", 1, 1), ("Cargo.lock", 0, 3)]
+            [("Cargo.lock", 0, 3), ("a.rs", 2, 0), ("b.rs", 1, 1)]
         );
+        assert_eq!(
+            s.rows(),
+            [
+                SummaryRow::File(0),
+                SummaryRow::File(1),
+                SummaryRow::Entity(0),
+                SummaryRow::Entity(1),
+                SummaryRow::File(2),
+                SummaryRow::Entity(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn changed_file_labels() {
+        let file = |untracked, reason: Option<&str>| ChangedFile {
+            path: "x".into(),
+            untracked,
+            not_analysed: reason.map(Into::into),
+            regions: 0,
+        };
+        assert_eq!(file(true, None).label().as_deref(), Some("untracked"));
+        assert_eq!(
+            file(false, Some("binary")).label().as_deref(),
+            Some("binary")
+        );
+        assert_eq!(
+            file(false, Some("too large")).label().as_deref(),
+            Some("not analysed (too large)")
+        );
+        assert_eq!(
+            file(true, Some("binary")).label().as_deref(),
+            Some("untracked · binary")
+        );
+        assert_eq!(file(false, None).label(), None);
     }
 
     #[test]

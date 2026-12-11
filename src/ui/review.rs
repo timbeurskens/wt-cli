@@ -179,12 +179,6 @@ fn diff_header(app: &App, diff: &ReviewDiff, width: usize) -> Vec<Line<'static>>
         line.spans.insert(0, Span::raw("  "));
         out.push(line);
     }
-    for file in &diff.untracked {
-        out.push(Line::from(vec![
-            Span::styled("  ?? ", theme::untracked()),
-            Span::raw(file.clone()),
-        ]));
-    }
     out.extend(entity_lines(&diff.semantic, width));
     out.push(Line::default());
     out
@@ -209,36 +203,34 @@ fn entity_lines(summary: &SemanticSummary, width: usize) -> Vec<Line<'static>> {
         }
         if counts.cosmetic > 0 {
             line.push(Span::styled(
-                format!(" · {} format-only", counts.cosmetic),
+                format!(" · {} cosmetic", counts.cosmetic),
                 theme::dim(),
             ));
         }
         out.push(Line::from(line));
         for group in summary.by_file() {
-            let mut file = vec![Span::styled(format!("  {}", group.file), theme::bold())];
-            if group.regions > 0 {
-                file.push(Span::styled(
+            let file = group.file;
+            let mut line = vec![Span::styled(format!("  {}", file.path), theme::bold())];
+            if file.regions > 0 {
+                line.push(Span::styled(
                     format!(
                         "  ~{} region{}",
-                        group.regions,
-                        if group.regions == 1 { "" } else { "s" }
+                        file.regions,
+                        if file.regions == 1 { "" } else { "s" }
                     ),
                     theme::modified(),
                 ));
             }
-            out.push(Line::from(file));
+            if let Some(label) = file.label() {
+                line.push(Span::styled(format!("  {label}"), theme::dim()));
+            }
+            out.push(Line::from(line));
             out.extend(group.entities.iter().map(entity_line));
         }
     }
-    if !summary.skipped.is_empty() {
-        let n = summary.skipped.len();
-        let text = format!(
-            "  {n} file{} not analysed: {}",
-            if n == 1 { "" } else { "s" },
-            summary.skipped.join(", ")
-        );
+    if let Some(unavailable) = &summary.unavailable {
         out.push(Line::styled(
-            truncate(&text, width).into_owned(),
+            truncate(&format!("  {unavailable}"), width).into_owned(),
             theme::dim(),
         ));
     }
@@ -273,7 +265,7 @@ fn entity_line(entity: &EntityDiff) -> Line<'static> {
         spans.push(Span::styled(format!("  {lines}"), theme::dim()));
     }
     if entity.cosmetic {
-        spans.push(Span::styled("  format only", theme::dim()));
+        spans.push(Span::styled("  cosmetic", theme::dim()));
     }
     Line::from(spans)
 }

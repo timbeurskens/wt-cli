@@ -516,7 +516,7 @@ pub(crate) mod test_support {
     use crate::meta::{MetaFile, WorkState, WorktreeMeta};
     use crate::model::{GitSnapshot, Load, Worktree, WorktreeKey};
     use crate::review::{PublishRequest, ReviewDiff};
-    use crate::semantic::{ChangeKind, EntityDiff, Regions, SemanticSummary};
+    use crate::semantic::{ChangeKind, ChangedFile, EntityDiff, SemanticSummary};
 
     pub const NOW: i64 = 1_750_000_000;
 
@@ -942,6 +942,7 @@ pub(crate) mod test_support {
             name: name.into(),
             change,
             from: None,
+            old_file: None,
             cosmetic,
             lines: Some(lines),
             old_lines: None,
@@ -973,11 +974,28 @@ pub(crate) mod test_support {
                     (1, 4),
                 ),
             ],
-            regions: vec![Regions {
-                file: "Cargo.lock".into(),
-                count: 4,
-            }],
-            skipped: vec!["logo.png (binary)".into()],
+            files: vec![
+                ChangedFile {
+                    path: "Cargo.lock".into(),
+                    regions: 4,
+                    ..ChangedFile::default()
+                },
+                ChangedFile {
+                    path: "logo.png".into(),
+                    not_analysed: Some("binary".into()),
+                    ..ChangedFile::default()
+                },
+                ChangedFile {
+                    path: "src/auth.rs".into(),
+                    ..ChangedFile::default()
+                },
+                ChangedFile {
+                    path: "src/token_cache.rs".into(),
+                    untracked: true,
+                    ..ChangedFile::default()
+                },
+            ],
+            unavailable: None,
         };
         diff
     }
@@ -1351,7 +1369,7 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("Handle expired refresh tokens"), "{s}");
-        assert!(s.contains("?? src/token_cache.rs"), "{s}");
+        assert!(s.contains("src/token_cache.rs  untracked"), "{s}");
         assert!(s.contains("+fn refresh() -> Result<Token> {}"), "{s}");
         assert!(s.contains("a merge"), "accept merges without a remote: {s}");
         app.has_remote = true;
@@ -1370,14 +1388,13 @@ mod tests {
             "entities",
             "+1",
             "~2",
-            "1 format-only",
+            "1 cosmetic",
             "function refresh",
             "L1",
-            "format only",
+            "logo.png  binary",
             "struct TokenCache",
             "Cargo.lock",
             "~4 regions",
-            "1 file not analysed: logo.png (binary)",
         ] {
             assert!(s.contains(needle), "{needle}: {s}");
         }
