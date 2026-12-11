@@ -172,6 +172,10 @@ _Avoid_: Prune
 A named unit of a file that can be compared on its own: a function, a type, a Markdown section.
 _Avoid_: Symbol, node, item
 
+**Line diff**:
+Git's line-by-line diff of a worktree since the merge base, with untracked files shown as wholly added.
+_Avoid_: Patch, unified diff, raw diff
+
 **Change summary**:
 The list of entity changes and regions in a worktree since the merge base.
 _Avoid_: Semantic summary, summary (bare), diff
