@@ -3852,37 +3852,114 @@ mod tests {
         app
     }
 
-    #[test]
-    fn braces_jump_between_entity_hunks() {
+    /// `R`, then the review diff fixture arrives. Its rows: `Cargo.lock`,
+    /// `logo.png`, `src/auth.rs`, `refresh`, `normalize` (cosmetic),
+    /// `src/token_cache.rs`, `TokenCache`.
+    fn loaded_review() -> App {
         let mut app = review_app();
         ch(&mut app, 'R');
-        let key = view_key(&app).unwrap();
-        let path = match &app.mode {
-            Mode::Review(view) => view.path.clone(),
-            _ => panic!(),
+        feed_diff(&mut app, crate::ui::test_support::review_diff());
+        app
+    }
+
+    fn feed_diff(app: &mut App, diff: crate::review::ReviewDiff) {
+        let (key, path) = match &app.mode {
+            Mode::Review(view) => (view.key.clone(), view.path.clone()),
+            _ => panic!("not reviewing"),
         };
-        let mut diff = crate::review::parse_patch(&"+x\n".repeat(40));
-        diff.anchors = vec![5, 20];
         app.handle_msg(Msg::Diff {
             key,
             path,
             result: Ok(diff),
         });
-        let scroll = |app: &App| match &app.mode {
-            Mode::Review(view) => (view.scroll, app.review_header_len(view)),
-            _ => panic!(),
-        };
-        let h = scroll(&app).1;
-        ch(&mut app, '{');
-        assert_eq!(scroll(&app).0, 0, "nothing before the first anchor");
-        for expected in [h + 5, h + 20, h + 20] {
+    }
+
+    fn review(app: &App) -> &crate::app::ReviewView {
+        match &app.mode {
+            Mode::Review(view) => view,
+            other => panic!("not reviewing: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn braces_select_non_cosmetic_entities() {
+        let mut app = loaded_review();
+        for expected in [3, 6, 6] {
             ch(&mut app, '}');
-            assert_eq!(scroll(&app).0, expected);
+            assert_eq!(review(&app).selected, Some(expected));
         }
-        for expected in [h + 5, h + 5] {
+        for expected in [3, 3] {
             ch(&mut app, '{');
-            assert_eq!(scroll(&app).0, expected);
+            assert_eq!(review(&app).selected, Some(expected));
         }
+    }
+
+    #[test]
+    fn selecting_narrows_the_diff_and_esc_clears_then_closes() {
+        let mut app = loaded_review();
+        let diff = crate::ui::test_support::review_diff();
+        let rows = diff.semantic.rows();
+        ch(&mut app, ' ');
+        ch(&mut app, 'j');
+        let view = review(&app);
+        assert_eq!(view.selected, Some(0));
+        assert_eq!(view.excerpt, Some(crate::review::excerpt(&diff, rows[0])));
+        assert_eq!(view.scroll, 0);
+        ch(&mut app, 'k');
+        assert_eq!(review(&app).selected, Some(0), "clamped at the first row");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(review(&app).selected, None);
+        assert_eq!(review(&app).excerpt, None);
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn scroll_keys_move_the_diff_pane_and_clamp() {
+        let mut app = loaded_review();
+        let max = app.review_max_scroll(review(&app));
+        assert_eq!(max, crate::ui::test_support::review_diff().patch.len() + 1);
+        ch(&mut app, ' ');
+        assert_eq!(review(&app).scroll, REVIEW_PAGE.min(max));
+        ch(&mut app, 'g');
+        assert_eq!(review(&app).scroll, 0);
+        ch(&mut app, 'G');
+        assert_eq!(review(&app).scroll, max);
+        ch(&mut app, '}');
+        let view = review(&app);
+        assert_eq!(view.scroll, 0, "a new selection starts at its top");
+        let lines = view.excerpt.as_ref().map(|e| e.lines).unwrap();
+        assert_eq!(app.review_max_scroll(view), lines + 1);
+    }
+
+    #[test]
+    fn reload_keeps_the_selection_when_the_row_is_still_there() {
+        let mut app = loaded_review();
+        ch(&mut app, '}');
+        ch(&mut app, 'r');
+        feed_diff(&mut app, crate::ui::test_support::review_diff());
+        assert_eq!(review(&app).selected, Some(3));
+        assert!(review(&app).excerpt.is_some());
+
+        ch(&mut app, 'G');
+        ch(&mut app, '}');
+        ch(&mut app, '}');
+        assert_eq!(review(&app).selected, Some(6));
+        ch(&mut app, 'r');
+        let mut gone = crate::ui::test_support::review_diff();
+        gone.semantic.entities.retain(|e| e.name != "TokenCache");
+        feed_diff(&mut app, gone);
+        assert_eq!(review(&app).selected, None);
+        assert_eq!(review(&app).excerpt, None);
+    }
+
+    #[test]
+    fn moving_through_the_queue_resets_the_selection() {
+        let mut app = loaded_review();
+        ch(&mut app, '}');
+        ch(&mut app, 'n');
+        assert_eq!(review(&app).selected, None);
+        assert_eq!(review(&app).excerpt, None);
     }
 
     #[test]
@@ -3926,11 +4003,12 @@ mod tests {
         };
         assert!(matches!(view.diff, Load::Ready(_)));
 
-        ch(&mut app, 'j');
+        ch(&mut app, ' ');
         let Mode::Review(view) = &app.mode else {
             panic!()
         };
-        assert_eq!(view.scroll, 1);
+        assert_eq!(view.scroll, REVIEW_PAGE.min(app.review_max_scroll(view)));
+        assert!(view.scroll > 0);
         ch(&mut app, 'n');
         assert_eq!(view_key(&app), Some(lkey("a")));
         ch(&mut app, 'n');

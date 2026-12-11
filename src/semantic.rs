@@ -102,6 +102,17 @@ pub struct FileGroup<'a> {
     pub entities: &'a [EntityDiff],
 }
 
+/// What a [`SummaryRow`] points at, stable across reloads of the summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowId {
+    File(String),
+    Entity {
+        file: String,
+        kind: String,
+        name: String,
+    },
+}
+
 /// A selectable line of a change summary: indices into
 /// [`SemanticSummary::files`] and [`SemanticSummary::entities`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +168,33 @@ impl SemanticSummary {
             rows.extend(self.entities_of(&file.path).map(SummaryRow::Entity));
         }
         rows
+    }
+
+    /// The identity of `row`, to find it again in a reloaded summary.
+    pub fn row_id(&self, row: SummaryRow) -> RowId {
+        match row {
+            SummaryRow::File(i) => RowId::File(self.files[i].path.clone()),
+            SummaryRow::Entity(i) => {
+                let e = &self.entities[i];
+                RowId::Entity {
+                    file: e.file.clone(),
+                    kind: e.kind.clone(),
+                    name: e.name.clone(),
+                }
+            }
+        }
+    }
+
+    /// Index into [`Self::rows`] of the row `id` names, if it is still there.
+    pub fn find_row(&self, id: &RowId) -> Option<usize> {
+        self.rows().into_iter().position(|row| match (row, id) {
+            (SummaryRow::File(i), RowId::File(path)) => self.files[i].path == *path,
+            (SummaryRow::Entity(i), RowId::Entity { file, kind, name }) => {
+                let e = &self.entities[i];
+                e.file == *file && e.kind == *kind && e.name == *name
+            }
+            _ => false,
+        })
     }
 
     pub fn counts(&self) -> Counts {
@@ -835,6 +873,36 @@ mod tests {
                 SummaryRow::Entity(2),
             ]
         );
+    }
+
+    #[test]
+    fn row_ids_find_their_row_again() {
+        let at = |file: &str, name: &str| EntityDiff {
+            file: file.into(),
+            name: name.into(),
+            ..entity(ChangeKind::Modified, Some((1, 1)), None)
+        };
+        let file = |path: &str| ChangedFile {
+            path: path.into(),
+            ..ChangedFile::default()
+        };
+        let s = SemanticSummary {
+            entities: vec![at("a.rs", "f"), at("a.rs", "g")],
+            files: vec![file("a.rs"), file("b.rs")],
+            unavailable: None,
+        };
+        for (i, row) in s.rows().into_iter().enumerate() {
+            assert_eq!(s.find_row(&s.row_id(row)), Some(i));
+        }
+        assert_eq!(
+            s.row_id(SummaryRow::Entity(1)),
+            RowId::Entity {
+                file: "a.rs".into(),
+                kind: "function".into(),
+                name: "g".into()
+            }
+        );
+        assert_eq!(s.find_row(&RowId::File("gone.rs".into())), None);
     }
 
     #[test]

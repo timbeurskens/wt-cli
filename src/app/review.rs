@@ -14,7 +14,8 @@ use crate::github::{self, PrError, PullRequest};
 use crate::merge::{self, CleanTarget, MergeOutcome, MergeRequest, MergeStyle};
 use crate::meta::WorkState;
 use crate::model::{Load, Worktree, WorktreeKey};
-use crate::review::{self, PublishOutcome, PublishRequest, ReviewDiff};
+use crate::review::{self, Excerpt, PublishOutcome, PublishRequest, ReviewDiff};
+use crate::semantic::{RowId, SummaryRow};
 
 /// Lines moved by a page in the review view.
 pub const REVIEW_PAGE: usize = PAGE * 2;
@@ -44,47 +45,62 @@ pub struct ReviewView {
     pub name: String,
     pub path: PathBuf,
     pub diff: Load<ReviewDiff>,
-    /// First visible line of the diff.
+    /// First visible line of the diff pane.
     pub scroll: usize,
+    /// Selected change-summary row (index into `SemanticSummary::rows`);
+    /// `None` shows the whole line diff.
+    pub selected: Option<usize>,
+    /// The selected row's part of the line diff (`Some` exactly when
+    /// `selected` is).
+    pub excerpt: Option<Excerpt>,
+    /// Row to select again once a reloaded diff arrives.
+    pub reselect: Option<RowId>,
+}
+
+impl ReviewView {
+    /// Select `row` (`None`: the whole line diff) and show it from the top.
+    fn select(&mut self, row: Option<usize>) {
+        let excerpt = match (&self.diff, row) {
+            (Load::Ready(diff), Some(i)) => diff
+                .semantic
+                .rows()
+                .get(i)
+                .map(|&r| review::excerpt(diff, r)),
+            _ => None,
+        };
+        self.selected = excerpt.is_some().then_some(row).flatten();
+        self.excerpt = excerpt;
+        self.scroll = 0;
+    }
+
+    fn rows(&self) -> Vec<SummaryRow> {
+        self.diff
+            .ready()
+            .map_or_else(Vec::new, |d| d.semantic.rows())
+    }
+
+    /// The previous (`forward == false`) or next non-cosmetic entity row.
+    fn entity_row(&self, forward: bool) -> Option<usize> {
+        let diff = self.diff.ready()?;
+        let rows = diff.semantic.rows();
+        let wanted = |&(_, row): &(usize, &SummaryRow)| matches!(row, SummaryRow::Entity(e) if !diff.semantic.entities[*e].cosmetic);
+        let mut candidates = rows.iter().enumerate().filter(wanted).map(|(i, _)| i);
+        match (self.selected, forward) {
+            (None, true) => candidates.next(),
+            (None, false) => candidates.next_back(),
+            (Some(cur), true) => candidates.find(|&i| i > cur),
+            (Some(cur), false) => candidates.rfind(|&i| i < cur),
+        }
+    }
 }
 
 impl App {
-    /// Lines the review view shows above the patch — exactly what
-    /// `ui::review` renders there (it truncates, never wraps), so jumps can
-    /// land on a given patch line.
-    pub fn review_header_len(&self, view: &ReviewView) -> usize {
-        let run = self.claude_of(&view.key).map_or(0, |run| {
-            let result = run
-                .result
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .lines()
-                .count();
-            // Status, prompt, result (capped, with a "more" line), blank.
-            2 + result.min(RESULT_LINES) + usize::from(result > RESULT_LINES) + 1
-        });
-        let diff = match &view.diff {
-            Load::Ready(d) if !d.is_empty() => {
-                let s = &d.semantic;
-                let entities = if s.is_empty() {
-                    0
-                } else {
-                    1 + s.files.len() + s.entities.len()
-                };
-                // Summary, commits, change summary, unavailable note, blank.
-                1 + d.commits.len() + entities + usize::from(s.unavailable.is_some()) + 1
-            }
-            _ => 1,
-        };
-        run + diff
-    }
-
-    /// Upper bound of the review view's `scroll`: header, patch and the
-    /// truncation note.
+    /// Upper bound of the review view's `scroll`: the shown lines plus the
+    /// note below them.
     pub fn review_max_scroll(&self, view: &ReviewView) -> usize {
-        match &view.diff {
-            Load::Ready(d) => self.review_header_len(view) + d.patch.len() + 1,
+        match (&view.diff, &view.excerpt) {
+            (Load::Ready(_), Some(excerpt)) => excerpt.lines + 1,
+            (Load::Ready(d), None) => d.patch.len() + 1,
             _ => 0,
         }
     }
@@ -221,11 +237,12 @@ impl App {
         let key = selected
             .filter(|k| queue.contains(k))
             .unwrap_or_else(|| first.clone());
-        self.enter_review(&key)
+        self.enter_review(&key, None)
     }
 
-    /// Show `key` in the review view and load its diff.
-    fn enter_review(&mut self, key: &WorktreeKey) -> Vec<Effect> {
+    /// Show `key` in the review view and load its diff; `reselect` is the
+    /// row to select again once it has arrived.
+    fn enter_review(&mut self, key: &WorktreeKey, reselect: Option<RowId>) -> Vec<Effect> {
         let Some(wt) = self.worktree(key) else {
             return Vec::new();
         };
@@ -243,6 +260,9 @@ impl App {
             path: path.clone(),
             diff: Load::Pending,
             scroll: 0,
+            selected: None,
+            excerpt: None,
+            reselect,
         });
         vec![Effect::LoadDiff {
             key: key.clone(),
@@ -261,7 +281,7 @@ impl App {
             .or_else(|| queue.first())
             .cloned();
         if let Some(key) = key {
-            self.enter_review(&key)
+            self.enter_review(&key, None)
         } else {
             self.mode = Mode::Normal;
             self.success("Review queue is empty");
@@ -297,34 +317,41 @@ impl App {
                 Ok(diff) => Load::Ready(diff),
                 Err(e) => Load::Failed(e),
             };
+            let row = view
+                .reselect
+                .take()
+                .zip(view.diff.ready())
+                .and_then(|(id, diff)| diff.semantic.find_row(&id));
+            view.select(row);
         }
     }
 
     pub(super) fn key_review(&mut self, key: KeyEvent, mut view: ReviewView) -> Vec<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let max = self.review_max_scroll(&view);
+        let last_row = view.rows().len().checked_sub(1);
         match key.code {
+            KeyCode::Esc if view.selected.is_some() => view.select(None),
             KeyCode::Esc | KeyCode::Char('q') => return Vec::new(),
             KeyCode::Char('d') if ctrl => view.scroll = (view.scroll + REVIEW_PAGE).min(max),
             KeyCode::Char('u') if ctrl => view.scroll = view.scroll.saturating_sub(REVIEW_PAGE),
-            KeyCode::Char('j') | KeyCode::Down => view.scroll = (view.scroll + 1).min(max),
-            KeyCode::Char('k') | KeyCode::Up => view.scroll = view.scroll.saturating_sub(1),
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(last) = last_row {
+                    view.select(Some(view.selected.map_or(0, |i| (i + 1).min(last))));
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if last_row.is_some() {
+                    view.select(Some(view.selected.map_or(0, |i| i.saturating_sub(1))));
+                }
+            }
             KeyCode::PageDown | KeyCode::Char(' ') => {
                 view.scroll = (view.scroll + REVIEW_PAGE).min(max);
             }
             KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(REVIEW_PAGE),
             KeyCode::Char('}' | '{') => {
-                if let Load::Ready(diff) = &view.diff {
-                    let header = self.review_header_len(&view);
-                    let mut targets = diff.anchors.iter().map(|a| (header + a).min(max));
-                    let target = if key.code == KeyCode::Char('}') {
-                        targets.find(|&t| t > view.scroll)
-                    } else {
-                        targets.rev().find(|&t| t < view.scroll)
-                    };
-                    if let Some(target) = target {
-                        view.scroll = target;
-                    }
+                if let Some(row) = view.entity_row(key.code == KeyCode::Char('}')) {
+                    view.select(Some(row));
                 }
             }
             KeyCode::Char('g') | KeyCode::Home => view.scroll = 0,
@@ -333,7 +360,13 @@ impl App {
             KeyCode::Char('p' | '[') | KeyCode::BackTab => {
                 return self.step_review(&view.key, false);
             }
-            KeyCode::Char('r') => return self.enter_review(&view.key),
+            KeyCode::Char('r') => {
+                let reselect = view
+                    .selected
+                    .zip(view.diff.ready())
+                    .and_then(|(i, d)| d.semantic.rows().get(i).map(|&r| d.semantic.row_id(r)));
+                return self.enter_review(&view.key, reselect);
+            }
             KeyCode::Char('a') => {
                 self.review_origin = Some(view.key.clone());
                 return if self.has_remote {
@@ -392,7 +425,7 @@ impl App {
             Some(i) => (i + n - 1) % n,
             None => 0,
         };
-        self.enter_review(&queue[next].clone())
+        self.enter_review(&queue[next].clone(), None)
     }
 
     /// `x` in review: mark the run as reviewed (drop its record), go on.

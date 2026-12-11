@@ -153,12 +153,13 @@ chosen. In the remove dialog, `f` toggles force, `b` also deletes the branch, an
 cancels; after an earlier run, `Tab` moves to the session choice, where
 `←` / `→` (or `Space`) switch between a new session and continuing the
 last one. In the merge dialog, `j` / `k` (or `1`–`9`) pick the target,
-`s` cycles the merge style and `Enter` merges. In the review view: `j` /
-`k`, `Space` / `PgDn`, `g` / `G` scroll; `{` / `}` jump to the previous /
-next changed entity (function, type, section); `n` / `p` (or `Tab`) move through
-the queue; `a` accepts, `m` merges into a chosen worktree, `c` follows up,
+`s` cycles the merge style and `Enter` merges. In the review view, `j` /
+`k` select a file or entity in the change summary and show its line diff,
+`Esc` shows the whole line diff again; `Space` / `PgDn`, `PgUp`, `g` / `G`
+scroll the line diff; `{` / `}` select the previous / next changed entity
+(function, type, section); `n` / `p` (or `Tab`) move through the queue; `a` accepts, `m` merges into a chosen worktree, `c` follows up,
 `C` opens the session, `o` opens the editor, `x` dismisses, `d` discards,
-`r` reloads and `Esc` closes.
+`r` reloads and `Esc` closes (once nothing is selected).
 
 ## CLI
 
@@ -261,10 +262,12 @@ status. `wt prune` drops runs of worktrees that no longer exist.
 ## Reviewing, merging and pull requests
 
 **Review queue.** Every worktree whose Claude run has finished waits in the
-review queue, oldest first. `R` opens it: Claude's prompt and summary, the
-commits it made, untracked files and the full diff against the merge base
-with the base branch (`default_base`) — committed and uncommitted work
-together. For each entry:
+review queue, oldest first. `R` opens it: on one side Claude's prompt and
+summary, the commits it made and the change summary (every changed file,
+untracked ones included, with its changed entities); on the other the line
+diff against the merge base with the base branch (`default_base`) —
+committed, uncommitted and untracked work together — or the part of it the
+selected file or entity covers. For each entry:
 
 - `a` **accept**. With a remote: commit any uncommitted changes, push the
   branch and open a pull request (or reuse the open one); the PR link is

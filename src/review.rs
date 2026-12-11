@@ -10,7 +10,7 @@ use rayon::prelude::*;
 
 use crate::compose::Writer;
 use crate::git::{CommitInfo, Repo};
-use crate::semantic::{ChangeKind, EntityDiff, SemanticSummary, SummaryRow};
+use crate::semantic::{SemanticSummary, SummaryRow};
 use crate::{github, semantic, sync};
 
 /// Longest patch kept for display, in lines.
@@ -35,8 +35,6 @@ pub struct ReviewDiff {
     pub removed: usize,
     /// The same changes (untracked files included), entity by entity.
     pub semantic: SemanticSummary,
-    /// `patch` indices of the hunks where changed entities start, sorted.
-    pub anchors: Vec<usize>,
     /// Where each file's part of `patch` lies, in patch order.
     pub sections: Vec<PatchFile>,
 }
@@ -104,7 +102,7 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
         "--no-ext-diff",
         "--no-textconv",
         "--find-renames",
-        // Whatever `diff.noprefix` / `diff.mnemonicPrefix` say: `anchors`
+        // Whatever `diff.noprefix` / `diff.mnemonicPrefix` say: `sections`
         // reads file names from `--- a/` and `+++ b/`.
         "--src-prefix=a/",
         "--dst-prefix=b/",
@@ -169,32 +167,7 @@ pub fn load(repo: &Repo, path: &Path, base: Option<&str>) -> crate::Result<Revie
             ..SemanticSummary::default()
         }
     });
-    diff.anchors = anchors(&diff.sections, &diff.semantic.entities);
     Ok(diff)
-}
-
-/// For each entity whose logic changed (cosmetic edits are skipped),
-/// the index in `patch` of the first hunk header (`@@`) of its file that
-/// overlaps it — its new lines, or its old lines once deleted. Sorted,
-/// without duplicates.
-pub fn anchors(sections: &[PatchFile], entities: &[EntityDiff]) -> Vec<usize> {
-    let mut out: Vec<usize> = entities
-        .iter()
-        .filter(|e| !e.cosmetic)
-        .filter_map(|e| {
-            let deleted = e.change == ChangeKind::Deleted;
-            let range = if deleted { e.old_lines? } else { e.lines? };
-            sections
-                .iter()
-                .filter(|s| s.path == e.file)
-                .flat_map(|s| &s.hunks)
-                .find(|h| overlaps(if deleted { h.old } else { h.new }, range))
-                .map(|h| h.lines.start)
-        })
-        .collect();
-    out.sort_unstable();
-    out.dedup();
-    out
 }
 
 /// A hunk side `(start, count)` touches the line range `(a, b)`.
@@ -493,6 +466,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::semantic::{ChangeKind, EntityDiff};
     use crate::testutil::git;
 
     const PATCH: &str = "diff --git a/a.rs b/a.rs
@@ -828,72 +802,7 @@ Binary files a/my logo.png and b/my logo.png differ
     }
 
     #[test]
-    fn anchors_point_at_the_hunk_of_each_logic_change() {
-        let sections = parse_patch(
-            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
-             @@ -1,3 +1,3 @@\n-x\n+y\n@@ -9,3 +9,3 @@\n-x\n+y\n\
-             diff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ /dev/null\n\
-             @@ -1,3 +0,0 @@\n-z\n",
-        )
-        .sections;
-        let entity = |file: &str, name: &str, change, cosmetic, lines, old_lines| EntityDiff {
-            file: file.into(),
-            kind: "function".into(),
-            name: name.into(),
-            change,
-            from: None,
-            old_file: None,
-            cosmetic,
-            lines,
-            old_lines,
-        };
-        let entities = [
-            entity(
-                "src/a.rs",
-                "keep",
-                ChangeKind::Modified,
-                false,
-                Some((1, 3)),
-                Some((1, 3)),
-            ),
-            entity(
-                "src/a.rs",
-                "tidy",
-                ChangeKind::Modified,
-                true,
-                Some((5, 7)),
-                Some((5, 7)),
-            ),
-            entity(
-                "src/a.rs",
-                "fresh",
-                ChangeKind::Added,
-                false,
-                Some((9, 11)),
-                None,
-            ),
-            entity(
-                "src/b.rs",
-                "legacy",
-                ChangeKind::Deleted,
-                false,
-                None,
-                Some((1, 3)),
-            ),
-            entity(
-                "src/new.rs",
-                "untracked",
-                ChangeKind::Added,
-                false,
-                Some((1, 3)),
-                None,
-            ),
-        ];
-        assert_eq!(anchors(&sections, &entities), [3, 6, 12]);
-    }
-
-    #[test]
-    fn anchors_survive_custom_diff_prefixes() {
+    fn sections_survive_custom_diff_prefixes() {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         git(&root, &["init", "-q"]);
@@ -905,8 +814,11 @@ Binary files a/my logo.png and b/my logo.png differ
         let repo = Repo::discover(&root).unwrap();
 
         let d = load(&repo, &root, None).unwrap();
-        let hunk = d.patch.iter().position(|l| l.starts_with("@@")).unwrap();
-        assert_eq!(d.anchors, [hunk], "{:?}", d.patch);
+        assert_eq!(d.sections.len(), 1, "{:?}", d.patch);
+        assert_eq!(
+            (d.sections[0].path.as_str(), d.sections[0].hunks.len()),
+            ("a.rs", 1)
+        );
     }
 
     #[test]
