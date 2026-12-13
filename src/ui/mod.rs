@@ -14,14 +14,16 @@ mod review;
 mod theme;
 
 pub use review::ReviewPanes;
+pub use theme::{Theme, set as set_theme};
 
 use std::borrow::Cow;
 use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::symbols::merge::MergeStrategy;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{ListState, Paragraph};
+use ratatui::widgets::{Block, BorderType, ListState, Paragraph, Wrap};
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
 
@@ -73,6 +75,14 @@ pub fn draw(frame: &mut Frame, app: &App, ui: &mut UiState) {
     } else {
         render_body(frame, body, app, ui);
     }
+    if popup::is_open(&app.mode) {
+        // Above the footer only: it keeps the popup's key hints readable.
+        let behind = Rect {
+            height: area.height - footer.map_or(0, |f| f.height),
+            ..area
+        };
+        frame.buffer_mut().set_style(behind, theme::backdrop());
+    }
     if let Some(f) = footer {
         render_footer(frame, f, app);
     }
@@ -84,26 +94,26 @@ pub fn draw(frame: &mut Frame, app: &App, ui: &mut UiState) {
     }
 }
 
-/// List and detail panes, side by side or stacked depending on width.
+/// List and detail panes in one frame, side by side or stacked depending
+/// on width; the panes overlap by one cell so they share the divider.
 fn render_body(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState) {
     let list_focused = matches!(app.mode, Mode::Normal | Mode::Filter);
     if area.width >= WIDE_LAYOUT_MIN_WIDTH {
-        let [left, right] = area.layout(&Layout::horizontal([
-            Constraint::Percentage(55),
-            Constraint::Fill(1),
-        ]));
+        let [left, right] = area.layout(
+            &Layout::horizontal([Constraint::Percentage(55), Constraint::Fill(1)]).spacing(-1),
+        );
         list::render(frame, left, app, ui, list_focused);
         detail::render(frame, right, app);
     } else if area.height >= STACKED_DETAIL_MIN_HEIGHT {
-        // Size the list to its rows (plus borders), but never more than half.
+        // Size the list to its cards (plus borders), but never more than half.
         let rows = u16::try_from(app.view.len())
             .unwrap_or(u16::MAX)
+            .saturating_mul(list::ROW_HEIGHT)
             .saturating_add(2);
         let list_h = rows.clamp(5, area.height / 2);
-        let [top, bottom] = area.layout(&Layout::vertical([
-            Constraint::Length(list_h),
-            Constraint::Fill(1),
-        ]));
+        let [top, bottom] = area.layout(
+            &Layout::vertical([Constraint::Length(list_h), Constraint::Fill(1)]).spacing(-1),
+        );
         list::render(frame, top, app, ui, list_focused);
         detail::render(frame, bottom, app);
     } else {
@@ -111,32 +121,93 @@ fn render_body(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState) {
     }
 }
 
-/// `wt · repo  ● 3  ◎ 1 …            /filter  sort:smart  ⠋`
+/// Rounded pane border titled `title`, merging with the borders of the
+/// panes next to it into one frame.
+fn pane_block(title: Line<'static>) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::border())
+        .merge_borders(MergeStrategy::Fuzzy)
+        .title(title)
+}
+
+/// Centred placeholder for an empty pane: a large muted glyph, `message`
+/// and optionally the key that helps, as a chip.
+fn render_empty_state(
+    frame: &mut Frame,
+    area: Rect,
+    glyph: Span<'static>,
+    message: &str,
+    hint: Option<(&str, &str)>,
+) {
+    let mut lines = vec![
+        Line::from(glyph).centered(),
+        Line::default(),
+        Line::styled(message.to_owned(), theme::dim()).centered(),
+    ];
+    if let Some((key, desc)) = hint {
+        lines.push(Line::default());
+        lines.push(Line::from(hint_spans(key, desc).to_vec()).centered());
+    }
+    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }),
+        area.centered_vertically(Constraint::Length(height)),
+    );
+}
+
+/// `line` padded with spaces to `width` columns, so a background in its
+/// style reaches across the whole row (`Paragraph` styles only the text).
+fn pad_to(mut line: Line<'_>, width: usize) -> Line<'_> {
+    let fill = width.saturating_sub(line.width());
+    if fill > 0 {
+        line.spans.push(Span::raw(" ".repeat(fill)));
+    }
+    line
+}
+
+/// `Title ─────────` section heading spanning `width` columns.
+fn section(title: &str, width: usize) -> Line<'static> {
+    let rule = width.saturating_sub(title.width() + 1);
+    Line::from(vec![
+        Span::styled(title.to_owned(), theme::heading()),
+        Span::raw(" "),
+        Span::styled("─".repeat(rule), theme::border()),
+    ])
+}
+
+/// ` wt  repo  ● 3  ◎ 1 …        ⠋ ✻ 1  sort smart` on a tinted bar; the
+/// filter replaces the state counts while it is shown.
 fn render_header(frame: &mut Frame, area: Rect, app: &App) -> Option<Position> {
+    frame.render_widget(Block::new().style(theme::bar()), area);
     let filtering = matches!(app.mode, Mode::Filter);
     let filter_value = app.filter.value();
     let show_filter = filtering || !filter_value.is_empty();
 
+    let title = header_title(app);
     let status = header_status(app);
-    let status_w = status.width() as u16;
-    let filter_w = if show_filter {
-        let wanted = filter_value.width().saturating_add(3);
-        let wanted = if filtering { wanted.max(16) } else { wanted };
-        (wanted as u16).min(FILTER_MAX_WIDTH).min(area.width / 2)
-    } else {
-        0
-    };
-
-    let [left, filter_area, status_area] = area.layout(&Layout::horizontal([
+    let [title_area, middle, status_area] = area.layout(&Layout::horizontal([
+        Constraint::Length(title.width() as u16),
         Constraint::Fill(1),
-        Constraint::Length(filter_w),
-        Constraint::Length(status_w),
+        Constraint::Length(status.width() as u16),
     ]));
-
-    frame.render_widget(Paragraph::new(header_title(app)), left);
+    frame.render_widget(Paragraph::new(title), title_area);
     frame.render_widget(Paragraph::new(status).right_aligned(), status_area);
 
-    if !show_filter || filter_area.width < 3 {
+    if !show_filter {
+        frame.render_widget(Paragraph::new(header_counts(app)), middle);
+        return None;
+    }
+    let width = (filter_value.width() as u16)
+        .saturating_add(4)
+        .max(if filtering { 18 } else { 0 })
+        .min(FILTER_MAX_WIDTH)
+        .min(middle.width);
+    let [filter_area, _] = middle.layout(&Layout::horizontal([
+        Constraint::Length(width),
+        Constraint::Fill(1),
+    ]));
+    if filter_area.width < 4 {
         return None;
     }
     let [slash, input_area] = filter_area.layout(&Layout::horizontal([
@@ -148,7 +219,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) -> Option<Position> {
     } else {
         theme::dim()
     };
-    frame.render_widget(Paragraph::new(Span::styled("/", slash_style)), slash);
+    frame.render_widget(Paragraph::new(Span::styled(" /", slash_style)), slash);
     let style = if filtering {
         theme::bold()
     } else {
@@ -157,15 +228,19 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) -> Option<Position> {
     render_input(frame, input_area, &app.filter, style, filtering)
 }
 
-/// Left part of the header: app name, repo and per-state count chips.
+/// Left part of the header: logo pill and repo name.
 fn header_title(app: &App) -> Line<'static> {
-    let mut spans = vec![
-        Span::styled(" wt", theme::title()),
-        Span::styled(" · ", theme::dim()),
+    Line::from(vec![
+        Span::styled(" wt ", theme::title_pill()),
+        Span::raw(" "),
         Span::styled(app.repo_name.clone(), theme::bold()),
-    ];
-    let counts = app.state_counts();
-    for (state, count) in WorkState::ALL.iter().zip(counts) {
+    ])
+}
+
+/// Per-state counts as coloured `glyph count` pairs.
+fn header_counts(app: &App) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (state, count) in WorkState::ALL.iter().zip(app.state_counts()) {
         if count == 0 {
             continue;
         }
@@ -178,13 +253,16 @@ fn header_title(app: &App) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Right part of the header: active Claude runs, sort, hide-done
-/// indicator, loading spinner.
+/// Right part of the header: loading spinner, active Claude runs,
+/// hide-done indicator, sort.
 fn header_status(app: &App) -> Line<'static> {
     let mut spans = Vec::new();
+    if app.loading {
+        spans.push(Span::styled(theme::spinner(app.tick), theme::key()));
+        spans.push(Span::raw("  "));
+    }
     let active = app.claude_active();
     if active > 0 {
-        spans.push(Span::raw("  "));
         spans.push(Span::styled(
             format!(
                 "{} {} {active}",
@@ -193,23 +271,20 @@ fn header_status(app: &App) -> Line<'static> {
             ),
             theme::claude(RunState::Running),
         ));
+        spans.push(Span::raw("  "));
     }
-    spans.extend([
-        Span::raw("  "),
-        Span::styled("sort:", theme::dim()),
-        Span::raw(app.sort.label()),
-    ]);
     if app.hide_done {
         spans.push(Span::styled(
-            format!("  {} hidden", WorkState::Done.icon()),
+            format!("{} hidden", WorkState::Done.icon()),
             theme::dim(),
         ));
-    }
-    if app.loading {
         spans.push(Span::raw("  "));
-        spans.push(Span::styled(theme::spinner(app.tick), theme::key()));
     }
-    spans.push(Span::raw(" "));
+    spans.extend([
+        Span::styled("sort ", theme::dim()),
+        Span::styled(app.sort.label(), theme::label()),
+        Span::raw(" "),
+    ]);
     Line::from(spans)
 }
 
@@ -223,24 +298,61 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(label.clone(), theme::bold()),
         ])
     } else if let Some(toast) = app.toast.as_ref().filter(|t| app.tick < t.until_tick) {
-        let style = theme::toast(toast.level);
+        let pad = if theme::tinted() { " " } else { "" };
         Line::from(vec![
             Span::raw(" "),
-            Span::styled(theme::toast_icon(toast.level), style),
-            Span::raw(" "),
-            Span::styled(toast.text.clone(), style),
+            Span::styled(
+                format!(
+                    "{pad}{} {}{pad}",
+                    theme::toast_icon(toast.level),
+                    toast.text
+                ),
+                theme::toast_pill(toast.level),
+            ),
         ])
     } else {
-        hint_line(&fitting_hints(
-            mode_hints(&app.mode),
-            usize::from(area.width),
-        ))
+        let mut hints = mode_hints(&app.mode, app.has_remote).to_vec();
+        if let Mode::Review(view) = &app.mode
+            && app.claude_of(&view.key).is_none()
+        {
+            // Nothing to dismiss, and `c` starts a fresh prompt.
+            hints.retain(|(key, _)| *key != "x");
+            for hint in &mut hints {
+                if hint.0 == "c" {
+                    hint.1 = "prompt";
+                }
+            }
+        }
+        hint_line(&fitting_hints(&hints, usize::from(area.width)))
     };
-    frame.render_widget(Paragraph::new(line), area);
+    frame.render_widget(Paragraph::new(line).style(theme::bar()), area);
+}
+
+/// Actions of the review view; the accept key publishes a PR when there is
+/// a remote, else merges.
+macro_rules! review_hints {
+    ($accept:literal) => {
+        &[
+            ("a", $accept),
+            ("m", "merge into…"),
+            ("c", "follow up"),
+            ("x", "dismiss"),
+            ("d", "discard"),
+            ("n/p", "next/prev"),
+            ("j/k", "select"),
+            ("{/}", "entity"),
+            ("space/pgup", "scroll"),
+            ("o", "editor"),
+            ("C", "claude"),
+            ("r", "reload"),
+            // Last: `fitting_hints` always keeps it.
+            ("esc", "back"),
+        ]
+    };
 }
 
 /// Short key hints for each mode, as `(key, description)` pairs.
-fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
+fn mode_hints(mode: &Mode, has_remote: bool) -> &'static [(&'static str, &'static str)] {
     match mode {
         Mode::Normal => &[
             ("n", "new"),
@@ -288,16 +400,8 @@ fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
             &[("↵", "run"), ("tab", "session"), ("esc", "cancel")]
         }
         Mode::ClaudePrompt(_) => &[("↵", "run"), ("esc", "cancel")],
-        // The review's actions are listed on its border.
-        Mode::Review(_) => &[
-            ("j/k", "select"),
-            ("{/}", "entity"),
-            ("space/pgup", "scroll"),
-            ("o", "editor"),
-            ("C", "claude"),
-            ("r", "reload"),
-            ("esc", "back"),
-        ],
+        Mode::Review(_) if has_remote => review_hints!("publish PR"),
+        Mode::Review(_) => review_hints!("merge"),
         Mode::SwitchBranch(_) => &[
             ("^n/^p", "pick"),
             ("tab", "accept"),
@@ -321,7 +425,20 @@ fn mode_hints(mode: &Mode) -> &'static [(&'static str, &'static str)] {
 
 /// Display width of one hint as rendered by [`hint_line`], with its separator.
 fn hint_width((key, desc): &(&str, &str)) -> usize {
-    2 + key.width() + 1 + desc.width()
+    2 + spans_width(&hint_spans(key, desc))
+}
+
+/// `key desc` with the key as a chip (padded only where chips are tinted).
+fn hint_spans(key: &str, desc: &str) -> [Span<'static>; 2] {
+    let key = if theme::tinted() {
+        format!(" {key} ")
+    } else {
+        key.to_owned()
+    };
+    [
+        Span::styled(key, theme::key_chip()),
+        Span::styled(format!(" {desc}"), theme::dim()),
+    ]
 }
 
 /// The hints that fit completely in `width` columns. A hint is never cut in
@@ -357,9 +474,7 @@ fn hint_line(hints: &[(&str, &str)]) -> Line<'static> {
         if i > 0 {
             spans.push(Span::raw("  "));
         }
-        spans.push(Span::styled((*key).to_owned(), theme::key()));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled((*desc).to_owned(), theme::dim()));
+        spans.extend(hint_spans(key, desc));
     }
     Line::from(spans)
 }
@@ -589,6 +704,7 @@ pub(crate) mod test_support {
                     timestamp: NOW - 2 * 86_400,
                 },
             ],
+            ahead_of_base: Some(2),
         }
     }
 
@@ -1192,7 +1308,7 @@ mod tests {
         let app = test_support::app();
         let s = screen(&app, 120, 30);
         let header = s.lines().next().unwrap_or_default();
-        assert!(header.contains("wt · repo"), "{header}");
+        assert!(header.contains(" wt  repo"), "{header}");
         assert!(header.contains("● 2"), "active chip: {header}");
         assert!(header.contains("◎ 1"), "review chip: {header}");
         assert!(header.contains("✖ 1"), "blocked chip: {header}");
@@ -1201,7 +1317,7 @@ mod tests {
             !header.contains("○"),
             "zero planned count skipped: {header}"
         );
-        assert!(header.contains("sort:smart"), "{header}");
+        assert!(header.contains("sort smart"), "{header}");
     }
 
     #[test]
@@ -1226,13 +1342,13 @@ mod tests {
         terminal.draw(|f| draw(f, &app, &mut ui)).expect("draw");
         let s = test_support::text(terminal.backend().buffer());
         let header = s.lines().next().unwrap_or_default();
-        assert!(header.contains("/ log"), "{header}");
+        assert!(header.contains(" /log"), "{header}");
         let pos = terminal.get_cursor_position().expect("cursor");
         assert_eq!(pos.y, 0);
         let col = header
-            .find("/ log")
+            .find("/log")
             .map_or_default(|b| header[..b].chars().count());
-        assert_eq!(usize::from(pos.x), col + 2 + 3, "cursor after 'log'");
+        assert_eq!(usize::from(pos.x), col + 1 + 3, "cursor after 'log'");
     }
 
     #[test]
@@ -1291,15 +1407,19 @@ mod tests {
         // The list and detail titles share a row in the wide layout.
         let row = wide.lines().nth(1).unwrap_or_default();
         assert!(
-            row.contains("Worktrees") && row.contains("feat/login"),
+            row.contains("Worktrees") && row.contains("Details"),
             "{row}"
         );
+        assert!(row.contains('┬'), "one frame: {row}");
 
         let narrow = screen(&app, 80, 30);
         let row = narrow.lines().nth(1).unwrap_or_default();
         assert!(row.contains("Worktrees"), "{row}");
         assert!(
-            narrow.lines().skip(2).any(|l| l.contains("Purpose")),
+            narrow
+                .lines()
+                .skip(2)
+                .any(|l| l.contains("├") && l.contains("Details")),
             "detail below the list"
         );
     }
@@ -1408,7 +1528,10 @@ mod tests {
             .unwrap();
         let s = screen(&app, 120, 40);
         for needle in [
-            "entities",
+            "Entities ─",
+            "+1 ~2 · 1 cosmetic",
+            "├─ ~ function refresh  L1",
+            "└─ + struct TokenCache",
             "+1",
             "~2",
             "1 cosmetic",
@@ -1421,6 +1544,27 @@ mod tests {
         ] {
             assert!(s.contains(needle), "{needle}: {s}");
         }
+    }
+
+    #[test]
+    fn review_marks_the_selection_and_tints_whole_diff_lines() {
+        let mut app = test_support::app_with_claude();
+        app.mode = review_mode(test_support::review_selected(3));
+        let s = screen(&app, 120, 40);
+        assert!(s.contains("▌ ├─ ~ function refresh"), "{s}");
+
+        let buf = theme::with_theme(theme::Theme::Dark, || test_support::render(&app, 120, 40));
+        let text = test_support::text(&buf);
+        let row = text
+            .lines()
+            .position(|l| l.contains("+fn refresh() -> Result<Token> {}"))
+            .and_then(|y| u16::try_from(y).ok())
+            .expect("added line on screen");
+        let right_edge = buf[(118, row)].bg;
+        assert!(
+            matches!(right_edge, ratatui::style::Color::Rgb(..)),
+            "tint reaches the pane edge: {right_edge:?}"
+        );
     }
 
     fn review_mode(view: crate::app::ReviewView) -> Mode {

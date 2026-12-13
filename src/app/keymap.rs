@@ -155,7 +155,7 @@ pub const BINDINGS: &[Binding] = &[
         CLAUDE,
     ),
     bind("x", Action::StopClaude, "Stop / dismiss Claude run", CLAUDE),
-    bind("R", Action::Review, "Review finished Claude runs", REVIEW),
+    bind("R", Action::Review, "Review changes", REVIEW),
     bind(
         "m",
         Action::MergeInto,

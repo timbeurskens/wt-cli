@@ -1,15 +1,15 @@
 //! Modal overlays: help, state picker, metadata form, new-worktree and
-//! switch-branch forms and confirmation dialogs. Each is a centered, bordered box drawn over a
-//! [`Clear`]ed area.
+//! switch-branch forms and confirmation dialogs. Each is a centered, padded
+//! box drawn over a [`Clear`]ed area of the dimmed screen.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::Style;
+use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use super::{display_path, hint_line, render_input, theme};
+use super::{display_path, hint_line, hint_spans, pad_to, render_input, theme};
 use crate::app::{
     App, BINDINGS, ClaudeField, ClaudeForm, ConfirmKind, Input, MergeForm, MetaField, MetaForm,
     Mode, NewField, NewForm, SwitchForm,
@@ -21,9 +21,22 @@ use crate::timefmt;
 /// Label column width inside forms (after the 2-column focus marker).
 const FORM_LABEL_WIDTH: u16 = 9;
 /// Preferred form width.
-const FORM_WIDTH: u16 = 72;
-/// Preferred help width.
-const HELP_WIDTH: u16 = 64;
+const FORM_WIDTH: u16 = 76;
+/// Preferred width of the single-column help.
+const HELP_WIDTH: u16 = 68;
+/// From this terminal width on, help sections flow into columns.
+const HELP_COLUMNS_MIN_WIDTH: u16 = 80;
+/// Columns between help columns.
+const HELP_GAP: usize = 4;
+/// Columns a popup's border and padding take from its width…
+const CHROME_W: u16 = 6;
+/// …and from its height.
+const CHROME_H: u16 = 4;
+
+/// Whether `mode` shows a popup over the screen.
+pub(super) fn is_open(mode: &Mode) -> bool {
+    !matches!(mode, Mode::Normal | Mode::Filter | Mode::Review(_))
+}
 
 /// Draw the overlay for `app.mode`, if any. Returns the cursor position of
 /// the focused text input.
@@ -61,8 +74,8 @@ fn popup_area(area: Rect, width: u16, height: u16) -> Rect {
     )
 }
 
-/// Clear `rect`, draw a rounded popup border with `title` and an optional
-/// bottom hint, and return the inner area.
+/// Clear `rect`, draw a padded popup with a rounded border, `title` as a
+/// pill and an optional bottom hint, and return the inner area.
 fn frame_popup(
     frame: &mut Frame,
     rect: Rect,
@@ -72,6 +85,8 @@ fn frame_popup(
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::border_focus())
+        .style(theme::popup())
+        .padding(Padding::symmetric(CHROME_W / 2 - 1, CHROME_H / 2 - 1))
         .title(title);
     if let Some(bottom) = bottom {
         block = block.title_bottom(bottom.right_aligned());
@@ -82,8 +97,37 @@ fn frame_popup(
     inner
 }
 
+/// ` text ` as a pill, set into the top border.
 fn title(text: &str) -> Line<'static> {
-    Line::styled(format!(" {text} "), theme::heading())
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled(format!(" {text} "), theme::title_pill()),
+        Span::raw(" "),
+    ])
+}
+
+/// Key hints for a popup's bottom border.
+fn bottom_hints(hints: &[(&str, &str)]) -> Line<'static> {
+    let mut line = hint_line(hints);
+    line.spans.push(Span::raw(" "));
+    line
+}
+
+/// `line` behind a `▌` bar, tinted and bold, when `selected`; behind blanks
+/// otherwise so the rows stay aligned.
+fn selectable(line: Line<'static>, selected: bool) -> Line<'static> {
+    let mut spans = vec![if selected {
+        Span::styled("▌ ", theme::selection_bar(true))
+    } else {
+        Span::raw("  ")
+    }];
+    spans.extend(line.spans);
+    let line = Line::from(spans);
+    if selected {
+        line.style(theme::row_selected().add_modifier(Modifier::BOLD))
+    } else {
+        line
+    }
 }
 
 fn u16_len(n: usize) -> u16 {
@@ -92,105 +136,181 @@ fn u16_len(n: usize) -> u16 {
 
 // ---------------------------------------------------------------- help ----
 
-/// Help text generated from [`BINDINGS`], grouped by `group` in first-seen
-/// order, followed by a legend of state icons and git badges.
-fn help_lines() -> Vec<Line<'static>> {
-    let key_width = BINDINGS.iter().map(|b| b.keys.width()).max().unwrap_or(0) + 2;
+/// One section per [`BINDINGS`] group, in first-seen order: the heading,
+/// then a line per binding with its keys as a chip.
+fn binding_sections() -> Vec<Vec<Line<'static>>> {
+    let pad = if theme::tinted() { 2 } else { 0 };
+    let key_width = BINDINGS.iter().map(|b| b.keys.width()).max().unwrap_or(0) + pad + 1;
     let mut groups: Vec<&str> = Vec::new();
     for b in BINDINGS {
         if !groups.contains(&b.group) {
             groups.push(b.group);
         }
     }
+    groups
+        .into_iter()
+        .map(|group| {
+            let mut lines = vec![Line::styled(group.to_owned(), theme::heading())];
+            for b in BINDINGS.iter().filter(|b| b.group == group) {
+                let [key, _] = hint_spans(b.keys, "");
+                let fill = key_width.saturating_sub(key.width());
+                lines.push(Line::from(vec![
+                    key,
+                    Span::raw(" ".repeat(fill)),
+                    Span::raw(b.description),
+                ]));
+            }
+            lines
+        })
+        .collect()
+}
+
+/// Legend sections for state icons, Claude run glyphs and git badges, two
+/// entries per line.
+fn legend_sections() -> Vec<Vec<Line<'static>>> {
+    const ENTRY_WIDTH: usize = 14;
+    let section = |heading: &str, entries: Vec<Span<'static>>| {
+        let mut lines = vec![Line::styled(heading.to_owned(), theme::heading())];
+        for pair in entries.chunks(2) {
+            let mut spans = Vec::new();
+            for entry in pair {
+                let fill = ENTRY_WIDTH.saturating_sub(entry.width());
+                spans.push(entry.clone());
+                spans.push(Span::raw(" ".repeat(fill)));
+            }
+            lines.push(Line::from(spans));
+        }
+        lines
+    };
+    let states = WorkState::ALL
+        .iter()
+        .map(|s| Span::styled(format!("{} {s}", s.icon()), theme::state(*s)))
+        .collect();
+    let runs = [
+        RunState::Running,
+        RunState::Succeeded,
+        RunState::Failed,
+        RunState::Stopped,
+    ]
+    .into_iter()
+    .map(|state| {
+        Span::styled(
+            format!("{} {}", theme::claude_glyph(state, 0), state.label()),
+            theme::claude(state),
+        )
+    })
+    .collect();
+    let badges = vec![
+        Span::styled("+ staged", theme::staged()),
+        Span::styled("~ modified", theme::modified()),
+        Span::styled("? untracked", theme::untracked()),
+        Span::styled("! conflicts", theme::error()),
+        Span::styled("↑ ahead", theme::ahead()),
+        Span::styled("↓ behind", theme::behind()),
+        Span::styled("✓ clean", theme::clean()),
+        Span::styled("⋯ loading", theme::dim()),
+        Span::styled("✗ error", theme::error()),
+    ];
+    vec![
+        section("States", states),
+        section("Claude runs", runs),
+        section("Git badges", badges),
+    ]
+}
+
+/// Binding sections followed by the legend sections.
+fn help_sections() -> Vec<Vec<Line<'static>>> {
+    let mut sections = binding_sections();
+    sections.extend(legend_sections());
+    sections
+}
+
+/// Single-column help: every section, separated by blank lines.
+fn help_lines() -> Vec<Line<'static>> {
     let mut out = Vec::new();
-    for group in groups {
+    for section in help_sections() {
         if !out.is_empty() {
             out.push(Line::default());
         }
-        out.push(Line::styled(group.to_owned(), theme::heading()));
-        for b in BINDINGS.iter().filter(|b| b.group == group) {
-            out.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(format!("{:<key_width$}", b.keys), theme::key()),
-                Span::raw(b.description),
-            ]));
-        }
+        out.extend(section);
     }
-
-    if !out.is_empty() {
-        out.push(Line::default());
-    }
-    out.push(Line::styled("States", theme::heading()));
-    let mut states = vec![Span::raw("  ")];
-    for s in WorkState::ALL {
-        states.push(Span::styled(format!("{} {}", s.icon(), s), theme::state(s)));
-        states.push(Span::raw("  "));
-    }
-    out.push(Line::from(states));
-    out.push(Line::default());
-    out.push(Line::styled("Claude runs", theme::heading()));
-    out.push(Line::from(
-        [
-            RunState::Running,
-            RunState::Succeeded,
-            RunState::Failed,
-            RunState::Stopped,
-        ]
-        .into_iter()
-        .flat_map(|state| {
-            [
-                Span::raw("  "),
-                Span::styled(
-                    format!("{} {}", theme::claude_glyph(state, 0), state.label()),
-                    theme::claude(state),
-                ),
-            ]
-        })
-        .collect::<Vec<_>>(),
-    ));
-    out.push(Line::default());
-    out.push(Line::styled("Git badges", theme::heading()));
-    out.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled("+ staged", theme::staged()),
-        Span::raw("  "),
-        Span::styled("~ modified", theme::modified()),
-        Span::raw("  "),
-        Span::styled("? untracked", theme::untracked()),
-        Span::raw("  "),
-        Span::styled("! conflicts", theme::error()),
-    ]));
-    out.push(Line::from(vec![
-        Span::raw("  "),
-        Span::styled("↑ ahead", theme::ahead()),
-        Span::raw("  "),
-        Span::styled("↓ behind", theme::behind()),
-        Span::raw("  "),
-        Span::styled("✓ clean", theme::clean()),
-        Span::raw("  "),
-        Span::styled("⋯ loading", theme::dim()),
-        Span::raw("  "),
-        Span::styled("✗ error", theme::error()),
-    ]));
     out
 }
 
+/// Help with its sections flowed into as many columns as fit in `width`;
+/// `None` when only one column fits.
+fn help_columns(width: usize) -> Option<Vec<Line<'static>>> {
+    let sections = help_sections();
+    let col_w = sections
+        .iter()
+        .flatten()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0);
+    let ncols = (width + HELP_GAP) / (col_w + HELP_GAP);
+    if ncols < 2 {
+        return None;
+    }
+    // Fill columns in order; a section that would overfill its column's
+    // share starts the next column, unless this is the last one.
+    let total: usize = sections.iter().map(|s| s.len() + 1).sum();
+    let share = total.div_ceil(ncols);
+    let mut columns: Vec<Vec<Line<'static>>> = Vec::new();
+    for section in sections {
+        let last_column = columns.len() == ncols;
+        match columns.last_mut() {
+            Some(c) if last_column || c.len() + 1 + section.len() <= share => {
+                c.push(Line::default());
+                c.extend(section);
+            }
+            _ => columns.push(section),
+        }
+    }
+    let rows = columns.iter().map(Vec::len).max().unwrap_or(0);
+    let out = (0..rows)
+        .map(|row| {
+            let mut spans = Vec::new();
+            for (i, column) in columns.iter().enumerate() {
+                let line = column.get(row).cloned().unwrap_or_default();
+                if i + 1 < columns.len() {
+                    let fill = col_w + HELP_GAP - line.width();
+                    spans.extend(line.spans);
+                    spans.push(Span::raw(" ".repeat(fill)));
+                } else {
+                    spans.extend(line.spans);
+                }
+            }
+            Line::from(spans)
+        })
+        .collect();
+    Some(out)
+}
+
 fn render_help(frame: &mut Frame, area: Rect, scroll: u16) {
-    let lines = help_lines();
+    let wide = area.width >= HELP_COLUMNS_MIN_WIDTH;
+    let columns = wide
+        .then(|| help_columns(usize::from(area.width.saturating_sub(CHROME_W + 4))))
+        .flatten();
+    let (lines, width) = match columns {
+        Some(lines) => {
+            let content_w = lines.iter().map(Line::width).max().unwrap_or(0);
+            (lines, u16_len(content_w).saturating_add(CHROME_W))
+        }
+        None => (help_lines(), HELP_WIDTH),
+    };
     let content_h = u16_len(lines.len());
-    let rect = popup_area(area, HELP_WIDTH, content_h.saturating_add(2));
-    let visible = rect.height.saturating_sub(2);
+    let rect = popup_area(area, width, content_h.saturating_add(CHROME_H));
+    let visible = rect.height.saturating_sub(CHROME_H);
     let max_scroll = content_h.saturating_sub(visible);
     let scroll = scroll.min(max_scroll);
     let bottom = if max_scroll > 0 {
         let pct = u32::from(scroll) * 100 / u32::from(max_scroll);
-        Line::from(vec![
-            Span::styled(format!(" {pct}% "), theme::dim()),
-            Span::styled("j/k", theme::key()),
-            Span::styled(" scroll ", theme::dim()),
-        ])
+        let mut line = bottom_hints(&[("j/k", "scroll")]);
+        line.spans
+            .insert(0, Span::styled(format!(" {pct}% "), theme::dim()));
+        line
     } else {
-        Line::styled(" any key closes ", theme::dim())
+        bottom_hints(&[("any key", "close")])
     };
     let inner = frame_popup(frame, rect, title("Help"), Some(bottom));
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
@@ -213,22 +333,18 @@ fn render_state_picker(frame: &mut Frame, area: Rect, app: &App, selected: usize
             if current == Some(state) {
                 spans.push(Span::styled(" current ", theme::dim()));
             }
-            let line = Line::from(spans);
-            if i == selected {
-                line.style(theme::selected())
-            } else {
-                line
-            }
+            selectable(Line::from(spans), i == selected)
         })
         .collect();
     let name = app
         .selected()
         .map_or_default(crate::model::Worktree::display_name);
-    let rect = popup_area(area, 32, u16_len(lines.len()).saturating_add(2));
-    let bottom = Line::from(vec![
-        Span::styled("↵", theme::key()),
-        Span::styled(" apply ", theme::dim()),
-    ]);
+    let rect = popup_area(
+        area,
+        30 + CHROME_W,
+        u16_len(lines.len()).saturating_add(CHROME_H),
+    );
+    let bottom = bottom_hints(&[("↵", "apply")]);
     let heading = if name.is_empty() {
         "Set state".to_owned()
     } else {
@@ -246,6 +362,9 @@ enum Row<'a> {
     Text(Line<'static>),
     /// Text wrapped over as many rows as it needs.
     Wrapped(Line<'static>, Style),
+    /// A warning or error block: wrapped text in `Style` behind a bar of
+    /// the same colour.
+    Callout(String, Style),
     /// Labelled single-line input.
     Input {
         label: &'static str,
@@ -268,6 +387,9 @@ impl Row<'_> {
             // Word wrapping can need more rows than `width / text width`,
             // so ask ratatui with the same settings `render_rows` uses.
             Self::Wrapped(line, _) => u16_len(wrapped(line.clone()).line_count(width.max(1))),
+            Self::Callout(text, _) => {
+                u16_len(wrapped(Line::raw(text.clone())).line_count(width.saturating_sub(2).max(1)))
+            }
             _ => 1,
         }
     }
@@ -297,9 +419,22 @@ fn render_rows(frame: &mut Frame, inner: Rect, rows: &[Row<'_>]) -> Option<Posit
         let h = row.height(inner.width).min(remaining);
         let rect = Rect::new(inner.x, y, inner.width, h);
         match row {
-            Row::Text(line) => frame.render_widget(Paragraph::new(line.clone()), rect),
+            Row::Text(line) => frame.render_widget(
+                Paragraph::new(pad_to(line.clone(), usize::from(rect.width))),
+                rect,
+            ),
             Row::Wrapped(line, style) => {
                 frame.render_widget(wrapped(line.clone()).style(*style), rect);
+            }
+            Row::Callout(text, style) => {
+                let block = Block::new()
+                    .borders(Borders::LEFT)
+                    .border_type(BorderType::Thick)
+                    .border_style(*style)
+                    .padding(Padding::left(1))
+                    .style(theme::callout());
+                let text = Line::styled(text.clone(), *style);
+                frame.render_widget(wrapped(text).block(block), rect);
             }
             Row::Input {
                 label,
@@ -308,17 +443,19 @@ fn render_rows(frame: &mut Frame, inner: Rect, rows: &[Row<'_>]) -> Option<Posit
                 placeholder,
             } => {
                 let value_area = render_label(frame, rect, label, *focused);
+                let value_area = if theme::tinted() {
+                    frame.render_widget(Block::new().style(theme::field()), value_area);
+                    value_area.inner(Margin::new(1, 0))
+                } else {
+                    value_area
+                };
                 if input.value().is_empty() && !placeholder.is_empty() {
                     frame.render_widget(
                         Paragraph::new(Span::styled(placeholder.clone(), theme::dim())),
                         value_area,
                     );
                 }
-                let style = if *focused {
-                    theme::focus_input()
-                } else {
-                    Style::new()
-                };
+                let style = theme::input_text(*focused);
                 if let Some(pos) = render_input(frame, value_area, input, style, *focused) {
                     cursor = Some(pos);
                 }
@@ -337,7 +474,8 @@ fn render_rows(frame: &mut Frame, inner: Rect, rows: &[Row<'_>]) -> Option<Posit
     cursor
 }
 
-/// Draw `› Label   ` and return the remaining value area.
+/// Draw `▌ Label   ` (the bar only when focused) and return the remaining
+/// value area.
 fn render_label(frame: &mut Frame, rect: Rect, label: &str, focused: bool) -> Rect {
     let [marker, label_area, value] = rect.layout(&Layout::horizontal([
         Constraint::Length(2),
@@ -345,7 +483,10 @@ fn render_label(frame: &mut Frame, rect: Rect, label: &str, focused: bool) -> Re
         Constraint::Fill(1),
     ]));
     if focused {
-        frame.render_widget(Paragraph::new(Span::styled("›", theme::key())), marker);
+        frame.render_widget(
+            Paragraph::new(Span::styled("▌", theme::selection_bar(true))),
+            marker,
+        );
     }
     let style = if focused {
         theme::focus_label()
@@ -368,17 +509,15 @@ fn render_form(
     rows: &[Row<'_>],
 ) -> Option<Position> {
     let width = FORM_WIDTH.min(area.width);
-    let inner_w = width.saturating_sub(2);
-    let height = rows_height(rows, inner_w).saturating_add(2);
+    let inner_w = width.saturating_sub(CHROME_W);
+    let height = rows_height(rows, inner_w).saturating_add(CHROME_H);
     let rect = popup_area(area, width, height);
     let inner = frame_popup(frame, rect, title(heading), Some(bottom));
     render_rows(frame, inner, rows)
 }
 
 fn form_bottom(action: &'static str) -> Line<'static> {
-    let mut line = hint_line(&[("tab", "next"), ("↵", action), ("esc", "cancel")]);
-    line.spans.push(Span::raw(" "));
-    line
+    bottom_hints(&[("tab", "next"), ("↵", action), ("esc", "cancel")])
 }
 
 /// `◀ value ▶` of a choice field cycled with ←/→ (arrows lit when focused).
@@ -402,7 +541,6 @@ fn render_meta_form(frame: &mut Frame, area: Rect, form: &MetaForm) -> Option<Po
         state_focused,
     );
     let rows = [
-        Row::Text(Line::default()),
         Row::Input {
             label: "Purpose",
             input: &form.purpose,
@@ -426,7 +564,6 @@ fn render_meta_form(frame: &mut Frame, area: Rect, form: &MetaForm) -> Option<Po
             focused: focus == MetaField::Link,
             placeholder: "issue / PR URL".to_owned(),
         },
-        Row::Text(Line::default()),
     ];
     render_form(
         frame,
@@ -439,15 +576,12 @@ fn render_meta_form(frame: &mut Frame, area: Rect, form: &MetaForm) -> Option<Po
 
 fn render_new_form(frame: &mut Frame, area: Rect, app: &App, form: &NewForm) -> Option<Position> {
     let focus = form.focus;
-    let mut rows = vec![
-        Row::Text(Line::default()),
-        Row::Input {
-            label: "Branch",
-            input: &form.branch,
-            focused: focus == NewField::Branch,
-            placeholder: "new or existing branch".to_owned(),
-        },
-    ];
+    let mut rows = vec![Row::Input {
+        label: "Branch",
+        input: &form.branch,
+        focused: focus == NewField::Branch,
+        placeholder: "new or existing branch".to_owned(),
+    }];
     if focus == NewField::Branch {
         rows.extend(suggestion_rows(&form.suggestions, form.suggestion));
     }
@@ -470,10 +604,7 @@ fn render_new_form(frame: &mut Frame, area: Rect, app: &App, form: &NewForm) -> 
     let (preview, style) = new_preview(app, form);
     rows.push(Row::Wrapped(preview, style));
     if let Some(err) = &form.error {
-        rows.push(Row::Wrapped(
-            Line::raw(format!("  ✗ {err}")),
-            theme::error(),
-        ));
+        rows.push(Row::Callout(format!("✗ {err}"), theme::error()));
     }
     let bottom = form_bottom("create");
     render_form(frame, area, "New worktree", bottom, &rows)
@@ -485,15 +616,17 @@ fn suggestion_rows(suggestions: &[String], selected: Option<usize>) -> Vec<Row<'
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let line = Line::from(vec![
-                Span::raw(" ".repeat(usize::from(FORM_LABEL_WIDTH) + 2)),
-                Span::styled("↳ ", theme::dim()),
-                Span::styled(s.clone(), theme::branch()),
-            ]);
+            let indent = Span::raw(" ".repeat(usize::from(FORM_LABEL_WIDTH) + 2));
+            let branch = Span::styled(s.clone(), theme::branch());
             Row::Text(if selected == Some(i) {
-                line.style(theme::selected())
+                Line::from(vec![
+                    indent,
+                    Span::styled("▌ ", theme::selection_bar(true)),
+                    branch,
+                ])
+                .style(theme::row_selected().add_modifier(Modifier::BOLD))
             } else {
-                line
+                Line::from(vec![indent, Span::styled("↳ ", theme::dim()), branch])
             })
         })
         .collect()
@@ -510,7 +643,6 @@ fn render_switch_form(
         None => Span::styled("detached HEAD", theme::dim()),
     };
     let mut rows = vec![
-        Row::Text(Line::default()),
         Row::Value {
             label: "Current",
             value: Line::from(current),
@@ -548,13 +680,9 @@ fn render_switch_form(
     };
     rows.push(Row::Wrapped(preview, style));
     if let Some(err) = &form.error {
-        rows.push(Row::Wrapped(
-            Line::raw(format!("  ✗ {err}")),
-            theme::error(),
-        ));
+        rows.push(Row::Callout(format!("✗ {err}"), theme::error()));
     }
-    let mut bottom = hint_line(&[("tab", "accept"), ("↵", "switch"), ("esc", "cancel")]);
-    bottom.spans.push(Span::raw(" "));
+    let bottom = bottom_hints(&[("tab", "accept"), ("↵", "switch"), ("esc", "cancel")]);
     render_form(
         frame,
         area,
@@ -595,15 +723,12 @@ fn render_claude_form(
     app: &App,
     form: &ClaudeForm,
 ) -> Option<Position> {
-    let mut rows = vec![
-        Row::Text(Line::default()),
-        Row::Input {
-            label: "Prompt",
-            input: &form.prompt,
-            focused: form.focus == ClaudeField::Prompt,
-            placeholder: "what should Claude do in this worktree?".to_owned(),
-        },
-    ];
+    let mut rows = vec![Row::Input {
+        label: "Prompt",
+        input: &form.prompt,
+        focused: form.focus == ClaudeField::Prompt,
+        placeholder: "what should Claude do in this worktree?".to_owned(),
+    }];
     if let Some(session) = &form.session {
         let focused = form.focus == ClaudeField::Session;
         let choice = match session {
@@ -637,17 +762,13 @@ fn render_claude_form(
         ));
     }
     if let Some(err) = &form.error {
-        rows.push(Row::Wrapped(
-            Line::raw(format!("  ✗ {err}")),
-            theme::error(),
-        ));
+        rows.push(Row::Callout(format!("✗ {err}"), theme::error()));
     }
-    let mut bottom = if form.session.is_some() {
-        hint_line(&[("tab", "session"), ("↵", "run"), ("esc", "cancel")])
+    let bottom = if form.session.is_some() {
+        bottom_hints(&[("tab", "session"), ("↵", "run"), ("esc", "cancel")])
     } else {
-        hint_line(&[("↵", "run"), ("esc", "cancel")])
+        bottom_hints(&[("↵", "run"), ("esc", "cancel")])
     };
-    bottom.spans.push(Span::raw(" "));
     render_form(
         frame,
         area,
@@ -692,17 +813,14 @@ fn stop_claude_rows(app: &App, name: &str, run: Option<&ClaudeRun>) -> Vec<Row<'
 
 fn render_merge_form(frame: &mut Frame, area: Rect, app: &App, form: &MergeForm) {
     let home = app.path_ctx.home.as_deref();
-    let mut rows: Vec<Row<'_>> = vec![
-        Row::Text(Line::default()),
-        Row::Wrapped(
-            Line::from(vec![
-                Span::raw("Merge "),
-                Span::styled(form.source_branch.clone(), theme::branch()),
-                Span::raw(" into:"),
-            ]),
-            Style::new(),
-        ),
-    ];
+    let mut rows: Vec<Row<'_>> = vec![Row::Wrapped(
+        Line::from(vec![
+            Span::raw("Merge "),
+            Span::styled(form.source_branch.clone(), theme::branch()),
+            Span::raw(" into:"),
+        ]),
+        Style::new(),
+    )];
     for (i, target) in form.targets.iter().enumerate() {
         let mut spans = vec![
             Span::styled(format!(" {} ", i + 1), theme::dim()),
@@ -715,12 +833,7 @@ fn render_merge_form(frame: &mut Frame, area: Rect, app: &App, form: &MergeForm)
         if target.dirty {
             spans.push(Span::styled("  uncommitted changes", theme::warning()));
         }
-        let line = Line::from(spans);
-        rows.push(Row::Text(if i == form.selected {
-            line.style(theme::selected())
-        } else {
-            line
-        }));
+        rows.push(Row::Text(selectable(Line::from(spans), i == form.selected)));
     }
     rows.push(Row::Text(Line::default()));
     rows.push(Row::Text(Line::from(vec![
@@ -742,14 +855,14 @@ fn render_merge_form(frame: &mut Frame, area: Rect, app: &App, form: &MergeForm)
         Style::new(),
     ));
     if form.changes > 0 {
-        rows.push(Row::Wrapped(
-            Line::raw(format!(
+        rows.push(Row::Callout(
+            format!(
                 "⚠ {} uncommitted change{} in {} will be committed first {}",
                 form.changes,
                 if form.changes == 1 { "" } else { "s" },
                 form.source_branch,
                 commit_as(app, &form.subject)
-            )),
+            ),
             theme::warning(),
         ));
     }
@@ -759,21 +872,18 @@ fn render_merge_form(frame: &mut Frame, area: Rect, app: &App, form: &MergeForm)
     ));
     if let Some(err) = &form.error {
         rows.push(Row::Text(Line::default()));
-        rows.push(Row::Wrapped(Line::raw(err.clone()), theme::error()));
+        rows.push(Row::Callout(err.clone(), theme::error()));
     }
-    rows.push(Row::Text(Line::default()));
-    let mut bottom = hint_line(&[
+    let bottom = bottom_hints(&[
         ("j/k", "target"),
         ("s", "style"),
         ("↵", "merge"),
         ("esc", "cancel"),
     ]);
-    bottom.spans.push(Span::raw(" "));
     let width = FORM_WIDTH.min(area.width);
-    let height = rows_height(&rows, width.saturating_sub(4)).saturating_add(2);
+    let height = rows_height(&rows, width.saturating_sub(CHROME_W)).saturating_add(CHROME_H);
     let rect = popup_area(area, width, height);
     let inner = frame_popup(frame, rect, title("Merge into…"), Some(bottom));
-    let inner = inner.inner(ratatui::layout::Margin::new(1, 0));
     render_rows(frame, inner, &rows);
 }
 
@@ -791,12 +901,11 @@ fn commit_as(app: &App, fallback: &str) -> String {
 
 fn checkbox(checked: bool, label: String, key: &'static str) -> Line<'static> {
     let (mark, style) = if checked {
-        ("[x] ", theme::warning())
+        ("[✓] ", theme::warning())
     } else {
         ("[ ] ", theme::dim())
     };
     Line::from(vec![
-        Span::raw("  "),
         Span::styled(mark, style),
         Span::raw(label),
         Span::styled(" (", theme::dim()),
@@ -813,7 +922,7 @@ fn render_confirm(
     hint: Option<&str>,
 ) {
     let home = app.path_ctx.home.as_deref();
-    let mut rows: Vec<Row<'_>> = vec![Row::Text(Line::default())];
+    let mut rows: Vec<Row<'_>> = Vec::new();
     let heading = match kind {
         ConfirmKind::Remove {
             key,
@@ -855,13 +964,13 @@ fn render_confirm(
                 } else {
                     "⚠ worktree has uncommitted changes"
                 };
-                rows.push(Row::Text(Line::styled(text, theme::warning())));
+                rows.push(Row::Callout(text.to_owned(), theme::warning()));
             }
             if app.claude_of(key).is_some_and(ClaudeRun::is_running) {
-                rows.push(Row::Text(Line::styled(
-                    "⚠ Claude is running here and will be stopped",
+                rows.push(Row::Callout(
+                    "⚠ Claude is running here and will be stopped".to_owned(),
                     theme::warning(),
-                )));
+                ));
             }
             rows.push(Row::Text(Line::default()));
             rows.push(Row::Text(checkbox(*force, "force".to_owned(), "f")));
@@ -1011,16 +1120,13 @@ fn render_confirm(
     };
     if let Some(hint) = hint {
         rows.push(Row::Text(Line::default()));
-        rows.push(Row::Wrapped(Line::raw(hint.to_owned()), theme::error()));
+        rows.push(Row::Callout(hint.to_owned(), theme::error()));
     }
-    rows.push(Row::Text(Line::default()));
-    let mut bottom = hint_line(&[("y", "confirm"), ("n", "cancel")]);
-    bottom.spans.push(Span::raw(" "));
-    let width = 60.min(area.width);
-    let height = rows_height(&rows, width.saturating_sub(2)).saturating_add(2);
+    let bottom = bottom_hints(&[("y", "confirm"), ("n", "cancel")]);
+    let width = 64.min(area.width);
+    let height = rows_height(&rows, width.saturating_sub(CHROME_W)).saturating_add(CHROME_H);
     let rect = popup_area(area, width, height);
     let inner = frame_popup(frame, rect, title(heading), Some(bottom));
-    let inner = inner.inner(ratatui::layout::Margin::new(1, 0));
     render_rows(frame, inner, &rows);
 }
 
@@ -1059,6 +1165,44 @@ mod tests {
             assert!(s.contains(first.description), "{s}");
         }
         assert!(s.contains("States") || !BINDINGS.is_empty(), "{s}");
+    }
+
+    #[test]
+    fn wide_help_flows_into_columns_without_scrolling() {
+        let s = screen(&with_mode(Mode::Help { scroll: 0 }), 170, 40);
+        assert!(
+            s.lines()
+                .any(|l| l.contains("Navigate") && l.contains("Organize")),
+            "{s}"
+        );
+        assert!(s.contains("any key close"), "{s}");
+        let narrow = screen(&with_mode(Mode::Help { scroll: 0 }), 70, 40);
+        assert!(
+            !narrow
+                .lines()
+                .any(|l| l.contains("Navigate") && l.contains("Organize")),
+            "{narrow}"
+        );
+    }
+
+    #[test]
+    fn popup_dims_the_screen_but_not_the_footer_or_itself() {
+        let buf = test_support::render(&with_mode(Mode::StatePicker { selected: 0 }), 90, 20);
+        let dimmed = |x, y| buf[(x, y)].modifier.contains(Modifier::DIM);
+        assert!(dimmed(1, 2), "list row behind the popup");
+        assert!(!dimmed(1, 19), "footer");
+        assert!(!dimmed(45, 10), "popup body");
+    }
+
+    #[test]
+    fn tinted_popups_paint_their_body() {
+        let buf = theme::with_theme(theme::Theme::Dark, || {
+            test_support::render(&with_mode(Mode::StatePicker { selected: 0 }), 90, 20)
+        });
+        assert_eq!(
+            buf[(45, 10)].bg,
+            theme::with_theme(theme::Theme::Dark, || theme::popup().bg.unwrap_or_default())
+        );
     }
 
     #[test]
@@ -1141,7 +1285,7 @@ mod tests {
             "New worktree",
             "Branch",
             "feat/lo",
-            "↳ feat/logout",
+            "▌ feat/logout",
             "Base",
             "Purpose",
             "✗ branch already checked out",
@@ -1205,7 +1349,7 @@ mod tests {
             "feat/login?",
             "~/repo.worktrees/feat-login",
             "uncommitted changes",
-            "[x] force",
+            "[✓] force",
             "[ ] also delete branch feat/login",
             "press f to force",
             "y confirm",

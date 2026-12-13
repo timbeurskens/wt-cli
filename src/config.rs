@@ -82,6 +82,12 @@ const FIELD_DOCS: &[(&str, &str)] = &[
          (fast-forward only) or \"squash\" (one commit).",
     ),
     (
+        "theme",
+        "Colours of the TUI: \"auto\" (Catppuccin in truecolor terminals, matched to a\n\
+         dark or light background, else the terminal's ANSI colours), \"dark\",\n\
+         \"light\" or \"ansi\". NO_COLOR turns colours off.",
+    ),
+    (
         "notify_command",
         "Command run (via sh) when a headless Claude run ends, even after wt has\n\
          exited. Empty = none. $WT_WORKTREE is the worktree path, $WT_EXIT_CODE\n\
@@ -102,6 +108,22 @@ const FIELD_DOCS: &[(&str, &str)] = &[
          diff. Empty = the purpose as title, the Claude prompt and summary as description.",
     ),
 ];
+
+/// The `theme` setting: how the TUI is coloured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// The Catppuccin palette in truecolor terminals, matched to the
+    /// terminal's background; ANSI colours elsewhere.
+    #[default]
+    Auto,
+    /// Catppuccin Mocha.
+    Dark,
+    /// Catppuccin Latte.
+    Light,
+    /// The terminal's 16 ANSI colours.
+    Ansi,
+}
 
 /// Default [`Config::claude_command`]: auto mode, which approves or refuses
 /// each tool call that needs permission on its own, since a headless run
@@ -145,6 +167,8 @@ pub struct Config {
     pub github_refresh_secs: u64,
     /// How local merges land; see [`crate::merge::MergeStyle`].
     pub merge_style: crate::merge::MergeStyle,
+    /// TUI colours; see [`ThemeChoice`].
+    pub theme: ThemeChoice,
     /// Shell command run when a headless Claude run ends (blank: none); see
     /// [`crate::claude::NOTIFY_ENV`].
     pub notify_command: String,
@@ -170,6 +194,7 @@ impl Default for Config {
             claude_command: DEFAULT_CLAUDE_COMMAND.to_owned(),
             github_refresh_secs: 120,
             merge_style: crate::merge::MergeStyle::Merge,
+            theme: ThemeChoice::Auto,
             notify_command: String::new(),
             commit_instructions: String::new(),
             pr_instructions: String::new(),

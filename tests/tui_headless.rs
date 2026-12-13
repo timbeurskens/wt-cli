@@ -106,6 +106,7 @@ impl Harness {
     }
 
     fn run(&mut self, effects: Vec<Effect>) {
+        let base = self.app.default_base.clone();
         let mut queue = VecDeque::from(effects);
         while let Some(effect) = queue.pop_front() {
             let repo = &self.workspace.repo;
@@ -117,7 +118,7 @@ impl Harness {
                 ],
                 Effect::LoadSnapshots(targets) => targets
                     .into_iter()
-                    .map(|(key, path)| worker::load_snapshot(repo, key, path, 10))
+                    .map(|(key, path)| worker::load_snapshot(repo, key, path, 10, base.as_deref()))
                     .collect(),
                 Effect::LoadBranches => vec![worker::load_branches(repo)],
                 Effect::Create { req, meta } => vec![worker::create(repo, &req, meta)],
@@ -430,7 +431,7 @@ fn tui_end_to_end_headless() {
     h.key(KeyCode::Char('f'));
     h.key(KeyCode::Char('b'));
     let [wide, narrow] = h.render();
-    assert_contains(&wide, "[x] force");
+    assert_contains(&wide, "[✓] force");
     assert_contains(&narrow, "bugfix");
     h.key(KeyCode::Char('y'));
     h.key(KeyCode::Esc); // clear filter
@@ -520,7 +521,7 @@ fn claude_prompt_runs_and_shows_status() {
     assert_eq!(run.activity.as_deref(), Some("Edit src/lib.rs"));
     let [wide, narrow] = h.render();
     assert_contains(&wide, "✻");
-    assert_contains(&wide, "Claude  ✻ done");
+    assert_contains(&wide, "✻ done");
     assert_contains(&wide, "Did: add a test (new)");
     assert_contains(&wide, "2 turns · $0.05");
     assert_contains(&narrow, "✻");
@@ -553,7 +554,7 @@ fn claude_prompt_runs_and_shows_status() {
     assert!(h.app.claude_of(&main).is_none());
     assert!(!run_dir.exists());
     let [wide, _] = h.render();
-    assert!(!wide.contains("Claude  "), "{wide}");
+    assert!(!wide.contains("Claude ─"), "{wide}");
 
     // A fresh TUI session picks up a run left behind by an earlier one.
     h.key(KeyCode::Char('c'));

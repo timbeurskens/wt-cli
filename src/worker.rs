@@ -33,19 +33,23 @@ pub struct Worker {
     notify: Option<Arc<str>>,
     /// Writes commit messages and PRs in the configured style.
     writer: Arc<Writer>,
+    /// Base branch snapshots count commits against.
+    base: Option<Arc<str>>,
     tx: Sender<Msg>,
 }
 
 impl Worker {
     /// A worker for `repo` configured by `config` (recent commits per
-    /// snapshot, Claude command) that reports results on `tx`.
-    pub fn new(repo: Repo, config: &Config, tx: Sender<Msg>) -> Self {
+    /// snapshot, Claude command), comparing worktrees with the base branch
+    /// `base`, that reports results on `tx`.
+    pub fn new(repo: Repo, config: &Config, base: Option<&str>, tx: Sender<Msg>) -> Self {
         Self {
             repo: Arc::new(repo),
             recent_commits: config.recent_commits,
             claude_command: config.claude_argv().into(),
             notify: config.notify().map(Arc::from),
             writer: Arc::new(Writer::new(config)),
+            base: base.map(Arc::from),
             tx,
         }
     }
@@ -84,7 +88,8 @@ impl Worker {
                 // One job per worktree so a slow status never delays the others.
                 for (key, path) in targets {
                     let n = self.recent_commits;
-                    self.spawn_job(move |repo| load_snapshot(repo, key, path, n));
+                    let base = self.base.clone();
+                    self.spawn_job(move |repo| load_snapshot(repo, key, path, n, base.as_deref()));
                 }
             }
             Effect::ListWorktrees => self.spawn_job(list_worktrees),
@@ -187,16 +192,36 @@ pub fn list_worktrees(repo: &Repo) -> Msg {
     Msg::Worktrees(repo.list_worktrees().map_err(|e| err_string(&e)))
 }
 
-/// Status + recent commits of one worktree → `Msg::Snapshot` (path echoed).
-pub fn load_snapshot(repo: &Repo, key: WorktreeKey, path: PathBuf, commits: usize) -> Msg {
-    let result = snapshot(repo, &path, commits).map_err(|e| err_string(&e));
+/// Status, recent commits and commits ahead of `base` of one worktree →
+/// `Msg::Snapshot` (path echoed).
+pub fn load_snapshot(
+    repo: &Repo,
+    key: WorktreeKey,
+    path: PathBuf,
+    commits: usize,
+    base: Option<&str>,
+) -> Msg {
+    let result = snapshot(repo, &path, commits, base).map_err(|e| err_string(&e));
     Msg::Snapshot { key, path, result }
 }
 
-fn snapshot(repo: &Repo, path: &Path, commits: usize) -> crate::Result<GitSnapshot> {
+fn snapshot(
+    repo: &Repo,
+    path: &Path,
+    commits: usize,
+    base: Option<&str>,
+) -> crate::Result<GitSnapshot> {
     let status = repo.status(path)?;
     let commits = repo.recent_commits(path, commits)?;
-    Ok(GitSnapshot { status, commits })
+    let ahead_of_base = match base {
+        Some(base) => repo.commits_ahead(path, base)?,
+        None => None,
+    };
+    Ok(GitSnapshot {
+        status,
+        commits,
+        ahead_of_base,
+    })
 }
 
 /// `Effect::LoadBranches` → `Msg::Branches`.
@@ -473,7 +498,7 @@ mod tests {
         };
         assert_eq!(list.len(), 1);
         std::fs::write(root.join("new.txt"), "x").unwrap();
-        let msg = load_snapshot(&repo, WorktreeKey::Main, root.clone(), 5);
+        let msg = load_snapshot(&repo, WorktreeKey::Main, root.clone(), 5, Some("HEAD"));
         let Msg::Snapshot {
             key,
             path,
@@ -487,13 +512,24 @@ mod tests {
         assert_eq!(snap.status.untracked, 1);
         assert_eq!(snap.commits.len(), 1);
         assert_eq!(snap.commits[0].subject, "init");
+        assert_eq!(snap.ahead_of_base, Some(0));
+        assert!(snap.has_changes(), "untracked file");
+
+        let msg = load_snapshot(&repo, WorktreeKey::Main, root.clone(), 5, Some("nope"));
+        let Msg::Snapshot {
+            result: Ok(snap), ..
+        } = msg
+        else {
+            panic!("{msg:?}")
+        };
+        assert_eq!(snap.ahead_of_base, None, "unknown base");
     }
 
     #[test]
     fn snapshot_error_is_reported() {
         let (tmp, _root, repo) = repo();
         let missing = tmp.path().join("missing");
-        let msg = load_snapshot(&repo, WorktreeKey::Linked("x".into()), missing, 5);
+        let msg = load_snapshot(&repo, WorktreeKey::Linked("x".into()), missing, 5, None);
         assert!(
             matches!(msg, Msg::Snapshot { result: Err(_), .. }),
             "{msg:?}"
@@ -632,7 +668,7 @@ mod tests {
             recent_commits: 3,
             ..Config::default()
         };
-        let worker = Worker::new(repo, &config, tx);
+        let worker = Worker::new(repo, &config, Some("main"), tx);
         assert_eq!(
             worker.spawn(Effect::OpenUrl("u".into())),
             Some(Effect::OpenUrl("u".into()))

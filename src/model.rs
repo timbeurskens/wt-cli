@@ -31,9 +31,17 @@ pub struct GitSnapshot {
     pub status: StatusSummary,
     /// Most recent commits on HEAD, newest first (at most ~10).
     pub commits: Vec<CommitInfo>,
+    /// Commits on HEAD that are not on the base branch; `None` without a
+    /// base branch or HEAD.
+    pub ahead_of_base: Option<usize>,
 }
 
 impl GitSnapshot {
+    /// Uncommitted or untracked files, or commits not on the base branch.
+    pub fn has_changes(&self) -> bool {
+        !self.status.is_clean() || self.ahead_of_base.is_some_and(|n| n > 0)
+    }
+
     /// Unix timestamp of the newest commit, if any.
     pub fn last_activity(&self) -> Option<i64> {
         self.commits.first().map(|c| c.timestamp)

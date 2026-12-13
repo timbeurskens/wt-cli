@@ -117,12 +117,18 @@ _Avoid_: Summary (bare), result
 
 ## Review
 
+**Review view**:
+The full-screen look at one worktree's changes against the base branch, together with its purpose and Claude run; opens on any worktree with a checkout.
+
+**Changes against the base branch**:
+Uncommitted or untracked files, or commits not on the base branch.
+
 **Review queue**:
-The finished Claude runs waiting for your verdict, oldest first.
+The worktrees waiting for your verdict: those with a finished Claude run (oldest first), then those with changes against the base branch (in list order); never one where Claude is still working.
 _Avoid_: Inbox, review (bare)
 
 **Review entry**:
-A worktree whose run record is of a finished run; it stays in the review queue exactly as long as that record exists.
+A worktree in the review queue.
 
 **Accept**:
 Your verdict that a review entry's work is good: publish it when there is a remote, else merge it locally; the run record is then dropped.

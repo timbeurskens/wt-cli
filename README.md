@@ -40,9 +40,10 @@ key hints at the bottom.
   even after you quit `wt` — and its status (running, done, failed) shows
   in the list, the header and the detail pane. `C` continues the session
   interactively.
-- **Review queue**: `R` steps through finished Claude runs with their full
-  diff against the base branch. Accept, follow up, dismiss or discard each
-  one without leaving the keyboard.
+- **Review**: `R` shows any worktree's full diff against the base branch
+  and steps through the review queue — finished Claude runs, then every
+  worktree with changes. Accept, follow up, dismiss or discard each one
+  without leaving the keyboard.
 - **Semantic diffs**: the review view and `wt diff` list the functions,
   types and sections that changed (via sem-core), mark cosmetic edits
   (whitespace, layout, comments), and `{` / `}` jump between them.
@@ -124,7 +125,7 @@ Run `wt` anywhere inside a repository. Press `?` for this table in-app.
 | `C` | Open Claude interactively (resumes the last run's session) |
 | `x` | Stop the running Claude run / dismiss a finished one |
 | **Review** | |
-| `R` | Review finished Claude runs (see below) |
+| `R` | Review changes (see below) |
 | `m` | Merge into another worktree |
 | `M` | Clean up merged worktrees (and their branches) |
 | `a` | Apply the state the PR suggests |
@@ -218,6 +219,7 @@ wt config --default > "$(wt config --path)"
 | `claude_command` | `"claude --permission-mode auto"` | Claude Code command for `c` / `C`, may include arguments. `wt` appends `-p --output-format stream-json --verbose` for headless runs. |
 | `github_refresh_secs` | `120` | Seconds between PR/CI refreshes through `gh`; `0` disables. Off automatically without `gh`, a remote or a login. |
 | `merge_style` | `"merge"` | Local merges (`m`, `wt merge`, review accept without a remote): `"merge"` (always a merge commit), `"ff"` (fast-forward only) or `"squash"`. |
+| `theme` | `"auto"` | TUI colours: `"auto"` (Catppuccin Mocha or Latte in truecolor terminals, picked from the terminal's background; the terminal's ANSI colours elsewhere), `"dark"`, `"light"` or `"ansi"`. `NO_COLOR` turns colours off. |
 | `notify_command` | `""` | Shell command run when a headless Claude run ends — even after `wt` has exited. `$WT_WORKTREE` and `$WT_EXIT_CODE` are set. |
 | `commit_instructions` | `""` | Style instructions for the commit messages `wt` writes (review accept, merging uncommitted changes). When set, Claude (`claude_command`) writes each message from the staged diff, with these instructions in its system prompt. Empty: the worktree's purpose. See [Messages in your style](#messages-in-your-style). |
 | `pr_instructions` | `""` | Style instructions for the pull requests `wt` opens. When set, Claude writes the title and description from the branch's commits and diff. Empty: the purpose as title, the Claude prompt and summary as description. |
@@ -264,13 +266,19 @@ status. `wt prune` drops runs of worktrees that no longer exist.
 
 ## Reviewing, merging and pull requests
 
-**Review queue.** Every worktree whose Claude run has finished waits in the
-review queue, oldest first. `R` opens it: on one side Claude's prompt and
-summary, the commits it made and the change summary (every changed file,
-untracked ones included, with its changed entities); on the other the line
-diff against the merge base with the base branch (`default_base`) —
+**Review view.** `R` opens the review view on the selected worktree, with or
+without a Claude run: on one side its purpose, Claude's prompt and summary
+(when there is a run), the commits and the change summary (every changed
+file, untracked ones included, with its changed entities); on the other the
+line diff against the merge base with the base branch (`default_base`) —
 committed, uncommitted and untracked work together — or the part of it the
-selected file or entity covers. For each entry:
+selected file or entity covers.
+
+**Review queue.** `n` / `p` step through the review queue: first every
+worktree whose Claude run has finished, oldest first, then every worktree
+with changes against the base branch (uncommitted or untracked files, or
+commits the base branch does not have), in list order. Worktrees where Claude
+is still working are left out. For each entry:
 
 - `a` **accept**. With a remote: commit any uncommitted changes, push the
   branch and open a pull request (or reuse the open one); the PR link is
@@ -282,8 +290,10 @@ selected file or entity covers. For each entry:
   the push is retried with `--force-with-lease --force-if-includes`, which
   still refuses to drop commits someone else pushed; the toast says so. Without a remote: merge it
   locally (below). Both ask for confirmation first.
-- `c` **follow up**: a new prompt that continues the run's session.
-- `x` **dismiss**: drop the run record (nothing in the worktree changes).
+- `c` **follow up**: a new prompt that continues the run's session (a fresh
+  one without a run).
+- `x` **dismiss**: drop the run record (nothing in the worktree changes);
+  only with a run.
 - `d` **discard**: remove the worktree.
 
 Accepting, following up or dismissing moves on to the next entry.

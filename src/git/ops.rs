@@ -181,6 +181,17 @@ impl Repo {
         Ok(parse_status_v2(&out))
     }
 
+    /// Number of commits on HEAD in `worktree` that are not on `base`;
+    /// `None` when either does not resolve (unborn HEAD, unknown base).
+    pub fn commits_ahead(&self, worktree: &Path, base: &str) -> Result<Option<usize>> {
+        let range = format!("{base}..HEAD");
+        let out = self
+            .git
+            .at(worktree)
+            .try_run(["rev-list", "--count", range.as_str()])?;
+        Ok(out.and_then(|n| n.trim().parse().ok()))
+    }
+
     /// Last `n` commits of HEAD in `worktree`, newest first. A repository
     /// with an unborn HEAD yields `Ok(vec![])`, not an error.
     pub fn recent_commits(&self, worktree: &Path, n: usize) -> Result<Vec<CommitInfo>> {
