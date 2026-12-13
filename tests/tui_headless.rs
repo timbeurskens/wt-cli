@@ -106,6 +106,7 @@ impl Harness {
     }
 
     fn run(&mut self, effects: Vec<Effect>) {
+        let base = self.app.default_base.clone();
         let mut queue = VecDeque::from(effects);
         while let Some(effect) = queue.pop_front() {
             let repo = &self.workspace.repo;
@@ -117,7 +118,7 @@ impl Harness {
                 ],
                 Effect::LoadSnapshots(targets) => targets
                     .into_iter()
-                    .map(|(key, path)| worker::load_snapshot(repo, key, path, 10))
+                    .map(|(key, path)| worker::load_snapshot(repo, key, path, 10, base.as_deref()))
                     .collect(),
                 Effect::LoadBranches => vec![worker::load_branches(repo)],
                 Effect::Create { req, meta } => vec![worker::create(repo, &req, meta)],

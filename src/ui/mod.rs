@@ -311,10 +311,19 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             ),
         ])
     } else {
-        hint_line(&fitting_hints(
-            mode_hints(&app.mode, app.has_remote),
-            usize::from(area.width),
-        ))
+        let mut hints = mode_hints(&app.mode, app.has_remote).to_vec();
+        if let Mode::Review(view) = &app.mode
+            && app.claude_of(&view.key).is_none()
+        {
+            // Nothing to dismiss, and `c` starts a fresh prompt.
+            hints.retain(|(key, _)| *key != "x");
+            for hint in &mut hints {
+                if hint.0 == "c" {
+                    hint.1 = "prompt";
+                }
+            }
+        }
+        hint_line(&fitting_hints(&hints, usize::from(area.width)))
     };
     frame.render_widget(Paragraph::new(line).style(theme::bar()), area);
 }
@@ -695,6 +704,7 @@ pub(crate) mod test_support {
                     timestamp: NOW - 2 * 86_400,
                 },
             ],
+            ahead_of_base: Some(2),
         }
     }
 

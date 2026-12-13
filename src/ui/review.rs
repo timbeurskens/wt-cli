@@ -248,8 +248,8 @@ fn push_section(out: &mut Vec<Line<'static>>, title: &str, width: usize) {
     out.push(section(title, width));
 }
 
-/// The summary pane's lines: the Claude section (status, prompt, result),
-/// the Changes section (counts and commits) and the Entities section (the
+/// The summary pane's lines: the Purpose section, the Claude section
+/// (status, prompt, result; only with a run), the Changes section (counts and commits) and the Entities section (the
 /// change summary as a tree); plus the index of the line that holds the
 /// first change-summary row.
 pub(super) fn summary_lines(
@@ -258,6 +258,13 @@ pub(super) fn summary_lines(
     width: usize,
 ) -> (Vec<Line<'static>>, usize) {
     let mut out = Vec::new();
+    push_section(&mut out, "Purpose", width);
+    let purpose = app.meta_of(&view.key).purpose.clone();
+    out.push(if purpose.is_empty() {
+        Line::styled("no purpose", theme::dim().add_modifier(Modifier::ITALIC))
+    } else {
+        Line::raw(truncate(&purpose, width).into_owned())
+    });
     if let Some(run) = app.claude_of(&view.key) {
         push_section(&mut out, "Claude", width);
         out.push(Line::from(detail::claude_status_spans(app, run)));
@@ -294,7 +301,8 @@ pub(super) fn summary_lines(
         ])),
         Load::Failed(e) => out.push(Line::styled(format!("✗ {e}"), theme::error())),
         Load::Ready(diff) => {
-            out.extend(diff_header(app, diff, width));
+            let has_run = app.claude_of(&view.key).is_some();
+            out.extend(diff_header(app, diff, has_run, width));
             let summary = &diff.semantic;
             if !summary.is_empty() || summary.unavailable.is_some() {
                 push_section(&mut out, "Entities", width);
@@ -307,11 +315,16 @@ pub(super) fn summary_lines(
     (out, first_row)
 }
 
-fn diff_header(app: &App, diff: &ReviewDiff, width: usize) -> Vec<Line<'static>> {
+fn diff_header(app: &App, diff: &ReviewDiff, has_run: bool, width: usize) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     if diff.is_empty() {
+        let dismiss = if has_run {
+            " — x dismisses this run"
+        } else {
+            ""
+        };
         out.push(Line::styled(
-            format!("No changes against {} — x dismisses this run", diff.base),
+            format!("No changes against {}{dismiss}", diff.base),
             theme::dim(),
         ));
         return out;

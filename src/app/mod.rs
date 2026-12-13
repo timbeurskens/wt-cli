@@ -268,10 +268,13 @@ pub struct App {
     /// Worktrees with a pull, rebase or branch switch in flight, with its
     /// label; nothing else may change their checkout meanwhile.
     syncing: HashMap<WorktreeKey, &'static str>,
-    /// The modal / operation in progress was started from the review queue
-    /// at this worktree; the queue re-opens once it is over (see
+    /// The modal / operation in progress was started from the review view
+    /// at this worktree; the view re-opens once it is over (see
     /// [`App::return_to_review`]).
     review_origin: Option<WorktreeKey>,
+    /// The work of `review_origin` was accepted: the view moves on to the
+    /// next review entry instead of re-opening it.
+    review_accepted: bool,
 }
 
 impl App {
@@ -310,6 +313,7 @@ impl App {
             has_remote: init.has_remote,
             syncing: HashMap::new(),
             review_origin: None,
+            review_accepted: false,
         }
     }
 
@@ -1966,6 +1970,7 @@ mod tests {
                 author: "t".into(),
                 timestamp: ts,
             }],
+            ahead_of_base: None,
         }
     }
 
@@ -3974,6 +3979,7 @@ mod tests {
         let mut app = review_app();
         assert!(!app.wants_mouse());
         assert_empty(&app.handle_mouse(ReviewMouse::Select(0)));
+        select(&mut app, "a");
         ch(&mut app, 'R');
         assert!(app.wants_mouse());
         ch(&mut app, 'd');
@@ -4003,14 +4009,21 @@ mod tests {
         let mut app = review_app();
         assert_eq!(app.review_queue(), vec![lkey("b"), lkey("a")]);
         select(&mut app, "main");
-        let fx = ch(&mut app, 'R');
+        ch(&mut app, 'R');
+        assert_eq!(
+            view_key(&app),
+            Some(WorktreeKey::Main),
+            "R opens any worktree"
+        );
+        let fx = ch(&mut app, 'n');
         assert_eq!(
             fx,
             vec![Effect::LoadDiff {
                 key: lkey("b"),
                 path: lpath("b"),
                 base: Some("main".into()),
-            }]
+            }],
+            "n from an unqueued worktree goes to the front"
         );
         assert_eq!(view_key(&app), Some(lkey("b")));
         assert_eq!(
@@ -4063,14 +4076,66 @@ mod tests {
         assert_eq!(view_key(&app), Some(lkey("a")));
 
         let mut app = app_with(&["a"]);
+        select(&mut app, "a");
+        ch(&mut app, 'R');
+        assert_eq!(view_key(&app), Some(lkey("a")), "with or without a run");
+
+        app.mode = Mode::Normal;
+        app.view.clear();
+        app.selected = 0;
         assert_empty(&ch(&mut app, 'R'));
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(toast_level(&app), Some(ToastLevel::Info));
     }
 
     #[test]
+    fn review_queue_adds_worktrees_with_changes_after_runs() {
+        let mut app = review_app();
+        give_snapshot(&mut app, &main_info(), snap(900, true));
+        assert_eq!(
+            app.review_queue(),
+            vec![lkey("b"), lkey("a")],
+            "Claude still works in main"
+        );
+        give_claude(&mut app, &WorktreeKey::Main, None);
+        assert_eq!(
+            app.review_queue(),
+            vec![lkey("b"), lkey("a"), WorktreeKey::Main]
+        );
+
+        let mut app = app_with(&["a", "b"]);
+        let mut ahead = snap(900, false);
+        ahead.ahead_of_base = Some(2);
+        give_snapshot(&mut app, &linked("b"), ahead);
+        give_snapshot(&mut app, &linked("a"), snap(900, false));
+        assert_eq!(app.review_queue(), vec![lkey("b")], "clean a is left out");
+
+        // Without a run there is nothing to dismiss; the entry stays.
+        select(&mut app, "b");
+        ch(&mut app, 'R');
+        assert_empty(&ch(&mut app, 'x'));
+        assert_eq!(view_key(&app), Some(lkey("b")));
+        assert_eq!(toast_level(&app), Some(ToastLevel::Info));
+    }
+
+    #[test]
+    fn review_of_a_busy_worktree_neither_dismisses_nor_follows_up() {
+        let mut app = review_app();
+        select(&mut app, "main");
+        ch(&mut app, 'R');
+        assert_empty(&ch(&mut app, 'x'));
+        assert_empty(&ch(&mut app, 'c'));
+        assert_eq!(view_key(&app), Some(WorktreeKey::Main));
+        assert!(
+            app.claude_of(&WorktreeKey::Main)
+                .is_some_and(ClaudeRun::is_running)
+        );
+    }
+
+    #[test]
     fn dismissing_in_review_moves_on_until_empty() {
         let mut app = review_app();
+        select(&mut app, "b");
         ch(&mut app, 'R');
         let fx = ch(&mut app, 'x');
         assert!(

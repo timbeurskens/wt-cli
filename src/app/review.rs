@@ -1,4 +1,4 @@
-//! Landing work: the review queue of finished Claude runs, local merges
+//! Landing work: the review view and its queue, local merges
 //! between worktrees, pull requests (status from `gh`, publishing) and the
 //! cleanup of merged worktrees. Same rules as the rest of `App`: pure state
 //! transitions that return effects.
@@ -13,7 +13,7 @@ use crate::claude::ClaudeRun;
 use crate::github::{self, PrError, PullRequest};
 use crate::merge::{self, CleanTarget, MergeOutcome, MergeRequest, MergeStyle};
 use crate::meta::WorkState;
-use crate::model::{Load, Worktree, WorktreeKey};
+use crate::model::{GitSnapshot, Load, Worktree, WorktreeKey};
 use crate::review::{self, Excerpt, PublishOutcome, PublishRequest, ReviewDiff};
 use crate::semantic::{RowId, SummaryRow};
 
@@ -38,7 +38,7 @@ pub struct GithubState {
     pub(super) last_refresh: i64,
 }
 
-/// The review view: one worktree of the queue with its diff.
+/// The review view: one worktree with its diff against the base branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewView {
     pub key: WorktreeKey,
@@ -241,34 +241,50 @@ impl App {
 
     // ---------------------------------------------------- review queue
 
-    /// Worktrees with a finished Claude run waiting for review, oldest
-    /// finished first.
+    /// The review queue: worktrees with a finished Claude run (oldest
+    /// finished first), then those with changes against the base branch in
+    /// list order; never one where Claude is starting or running.
     pub fn review_queue(&self) -> Vec<WorktreeKey> {
-        let mut queue: Vec<(&WorktreeKey, &ClaudeRun)> = self
+        let reviewable = |w: &Worktree| w.info.has_checkout() && !self.claude_busy(&w.info.key);
+        let mut runs: Vec<(&WorktreeKey, &ClaudeRun)> = self
             .worktrees
             .iter()
-            .filter(|w| w.info.has_checkout())
+            .filter(|w| reviewable(w))
             .filter_map(|w| {
-                let key = &w.info.key;
-                let run = self.claude.get(key)?;
-                (run.state.is_finished() && !self.claude_starting(key)).then_some((key, run))
+                let run = self.claude.get(&w.info.key)?;
+                run.state.is_finished().then_some((&w.info.key, run))
             })
             .collect();
-        queue.sort_by_key(|(key, run)| (run.finished_at, (*key).clone()));
-        queue.into_iter().map(|(k, _)| k.clone()).collect()
+        runs.sort_by_key(|(key, run)| (run.finished_at, (*key).clone()));
+        let mut queue: Vec<WorktreeKey> = runs.into_iter().map(|(k, _)| k.clone()).collect();
+        let hidden = (0..self.worktrees.len()).filter(|i| !self.view.contains(i));
+        for i in self.view.iter().copied().chain(hidden) {
+            let Some(wt) = self.worktrees.get(i) else {
+                continue;
+            };
+            let changed = wt.snapshot.ready().is_some_and(GitSnapshot::has_changes);
+            if changed && reviewable(wt) && !queue.contains(&wt.info.key) {
+                queue.push(wt.info.key.clone());
+            }
+        }
+        queue
     }
 
-    /// `R`: open the review queue at the selected worktree, or its start.
+    /// `R`: the review view of the selected worktree, whether or not it is
+    /// queued.
     pub(super) fn open_review(&mut self) -> Vec<Effect> {
-        let selected = self.selected_key();
-        let queue = self.review_queue();
-        let Some(first) = queue.first() else {
-            self.info("Nothing to review — finished Claude runs show up here");
+        let Some(wt) = self.selected() else {
+            if let Some(first) = self.review_queue().first() {
+                return self.enter_review(&first.clone(), None);
+            }
+            self.info("Nothing to review");
             return Vec::new();
         };
-        let key = selected
-            .filter(|k| queue.contains(k))
-            .unwrap_or_else(|| first.clone());
+        if !wt.info.has_checkout() {
+            self.info(format!("{} has no checkout to review", wt.display_name()));
+            return Vec::new();
+        }
+        let key = wt.info.key.clone();
         self.enter_review(&key, None)
     }
 
@@ -303,16 +319,16 @@ impl App {
         }]
     }
 
-    /// Back to the review queue after an action started from it: at
-    /// `prefer` if it is still queued, else at the front; or back to the
-    /// list once the queue is empty.
-    pub(super) fn resume_review(&mut self, prefer: Option<&WorktreeKey>) -> Vec<Effect> {
+    /// The review entry after `current` (wrapping; `current` itself when
+    /// it is the only one), the front of the queue when `current` is not
+    /// queued, or back to the list once the queue is empty.
+    fn advance_review(&mut self, current: &WorktreeKey) -> Vec<Effect> {
         let queue = self.review_queue();
-        let key = prefer
-            .filter(|k| queue.contains(k))
-            .or_else(|| queue.first())
-            .cloned();
-        if let Some(key) = key {
+        let next = match queue.iter().position(|k| k == current) {
+            Some(i) => queue.get((i + 1) % queue.len()),
+            None => queue.first(),
+        };
+        if let Some(key) = next.cloned() {
             self.enter_review(&key, None)
         } else {
             self.mode = Mode::Normal;
@@ -322,16 +338,25 @@ impl App {
     }
 
     /// Run after every key and message: once an action started from the
-    /// review queue is over (its modal closed, no operation in flight),
-    /// re-open the queue — at the same worktree if it is still queued (the
-    /// action was cancelled or failed), else at the front.
+    /// review view is over (its modal closed, no operation in flight),
+    /// re-open the view — on the next entry when the work was accepted,
+    /// else at the same worktree while it can still be reviewed (the action
+    /// was cancelled or failed), else at the front of the queue.
     pub(super) fn return_to_review(&mut self) -> Vec<Effect> {
         if !matches!(self.mode, Mode::Normal) || self.busy.is_some() {
             return Vec::new();
         }
-        match self.review_origin.take() {
-            Some(key) => self.resume_review(Some(&key)),
-            None => Vec::new(),
+        let accepted = std::mem::take(&mut self.review_accepted);
+        let Some(key) = self.review_origin.take() else {
+            return Vec::new();
+        };
+        let reviewable = self
+            .worktree(&key)
+            .is_some_and(|w| w.info.has_checkout() && !self.claude_busy(&key));
+        if reviewable && !accepted {
+            self.enter_review(&key, None)
+        } else {
+            self.advance_review(&key)
         }
     }
 
@@ -411,11 +436,14 @@ impl App {
                 self.review_origin = Some(view.key.clone());
                 return self.open_merge_form(&view.key);
             }
+            KeyCode::Char('c' | 'x') if self.claude_busy(&view.key) => {
+                self.info(format!("Claude is still working in {}", view.name));
+            }
             KeyCode::Char('c') => {
                 self.review_origin = Some(view.key.clone());
                 return self.review_follow_up(view);
             }
-            KeyCode::Char('x') => return self.review_dismiss(&view.key),
+            KeyCode::Char('x') => return self.review_dismiss(view),
             KeyCode::Char('d') => {
                 self.open_remove_for(&view.key);
                 if matches!(self.mode, Mode::Confirm { .. }) {
@@ -445,11 +473,12 @@ impl App {
         Vec::new()
     }
 
-    /// Move one position forward or back through the queue (wrapping).
+    /// Move one position forward or back through the queue (wrapping);
+    /// from a worktree that is not queued, to the front.
     fn step_review(&mut self, current: &WorktreeKey, forward: bool) -> Vec<Effect> {
         let queue = self.review_queue();
         if queue.is_empty() {
-            return self.resume_review(None);
+            return self.advance_review(current);
         }
         let n = queue.len();
         let next = match queue.iter().position(|k| k == current) {
@@ -461,10 +490,16 @@ impl App {
     }
 
     /// `x` in review: mark the run as reviewed (drop its record), go on.
-    fn review_dismiss(&mut self, key: &WorktreeKey) -> Vec<Effect> {
-        let mut effects: Vec<Effect> = self.dismiss_run(key).into_iter().collect();
+    fn review_dismiss(&mut self, view: ReviewView) -> Vec<Effect> {
+        let key = &view.key;
+        let Some(dismissed) = self.dismiss_run(key) else {
+            self.mode = Mode::Review(view);
+            self.info("No Claude run to dismiss");
+            return Vec::new();
+        };
+        let mut effects = vec![dismissed];
         let name = self.name_of(key);
-        effects.extend(self.resume_review(None));
+        effects.extend(self.advance_review(key));
         if matches!(self.mode, Mode::Review(_)) {
             self.info(format!("Dismissed the run in {name}"));
         }
@@ -643,7 +678,7 @@ impl App {
                 let mut effects = self.update_meta(key, |m| {
                     merge::mark_merged(m, is_main, target_branch, &outcome, now);
                 });
-                effects.extend(self.drop_finished_run(key));
+                effects.extend(self.accepted(key));
                 let n = outcome.commits;
                 let noun = if n == 1 { "commit" } else { "commits" };
                 let committed = if outcome.committed {
@@ -671,9 +706,12 @@ impl App {
         }
     }
 
-    /// Drop the record of a finished Claude run in `key` (its work was
-    /// accepted, so it leaves the review queue).
-    fn drop_finished_run(&mut self, key: &WorktreeKey) -> Option<Effect> {
+    /// `key`'s work was accepted: drop the record of its finished Claude run
+    /// and have the review view move on to the next entry.
+    fn accepted(&mut self, key: &WorktreeKey) -> Option<Effect> {
+        if self.review_origin.as_ref() == Some(key) {
+            self.review_accepted = true;
+        }
         if self.claude_of(key).is_some_and(|r| r.state.is_finished()) {
             self.dismiss_run(key)
         } else {
@@ -761,7 +799,7 @@ impl App {
                         m.state = WorkState::Review;
                     }
                 });
-                effects.extend(self.drop_finished_run(key));
+                effects.extend(self.accepted(key));
                 let verb = if out.created { "Opened" } else { "Updated" };
                 self.success_with_notes(format!("{verb} {} for {name}", out.pr_url), &out.notes);
                 effects.extend(self.load_prs(true));

@@ -72,7 +72,12 @@ pub fn run(options: RunOptions) -> anyhow::Result<Option<PathBuf>> {
     });
 
     let (tx, rx) = mpsc::channel();
-    let worker = Worker::new(workspace.repo.clone(), &workspace.config, tx);
+    let worker = Worker::new(
+        workspace.repo.clone(),
+        &workspace.config,
+        app.default_base.as_deref(),
+        tx,
+    );
     ui::set_theme(detect_theme(workspace.config.theme));
     let tui = Tui::new().context("failed to initialise the terminal")?;
     let mut runtime = Runtime {
