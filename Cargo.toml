@@ -1,6 +1,6 @@
 [package]
 name = "wt-cli"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 description = "A terminal UI for managing git worktrees together with their purpose and status"
