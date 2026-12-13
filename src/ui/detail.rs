@@ -1,12 +1,15 @@
 //! Detail pane for the selected worktree.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+use ratatui::widgets::{Padding, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use super::{display_path, theme, truncate, truncate_start};
+use super::{
+    claude_badge, display_path, pane_block, pr_badge, render_empty_state, section, spans_width,
+    theme, truncate, truncate_start,
+};
 use crate::app::{App, ClaudeStatus};
 use crate::claude::{self, ClaudeRun, RunState};
 use crate::git::{CommitInfo, FileChange, StatusSummary};
@@ -26,18 +29,17 @@ const MAX_RESULT_LINES: usize = 8;
 
 /// Render the detail pane into `area`.
 pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
+    let block = pane_block(Line::styled(" Details ", theme::pane_title(false)))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
     let Some(wt) = app.selected() else {
-        let block = block(Line::styled(" Details ", theme::heading()));
-        let inner = block.inner(area);
         frame.render_widget(block, area);
-        let msg = Paragraph::new(Line::styled("No worktree selected", theme::dim())).centered();
-        frame.render_widget(msg, inner.centered_vertically(Constraint::Length(1)));
+        let glyph = Span::styled("◇", theme::dim());
+        render_empty_state(frame, inner, glyph, "No worktree selected", None);
         return;
     };
     let meta = app.meta_of(&wt.info.key);
-    let block = block(title(wt, &meta));
-    let width = usize::from(block.inner(area).width);
-    let lines = lines(app, wt, &meta, width);
+    let lines = lines(app, wt, &meta, usize::from(inner.width));
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
@@ -46,33 +48,49 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn block(title: Line<'static>) -> Block<'static> {
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border())
-        .title(title)
-}
-
-/// ` name  ● review ` block title.
-fn title(wt: &Worktree, meta: &WorktreeMeta) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!(" {} ", wt.display_name()), theme::heading()),
-        Span::styled(
-            format!(" {} {} ", meta.state.icon(), meta.state),
-            theme::state(meta.state),
-        ),
-    ])
-}
-
 /// All content lines of the pane; `width` is the inner width used to
 /// truncate single-line entries (files, commits) instead of wrapping them.
 fn lines(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    out.extend(markers(wt, meta));
+    let mut out = hero(app, wt, meta, width);
     out.extend(facts(app, wt, meta, width));
     out.extend(claude_section(app, wt, width));
-    out.extend(about(meta));
+    out.extend(about(meta, width));
     out.extend(snapshot_sections(app, wt, width));
+    out
+}
+
+/// Name with state pill and PR / Claude badges, the purpose as subtitle,
+/// then the markers that apply.
+fn hero(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Line<'static>> {
+    let mut badges = vec![
+        Span::raw("  "),
+        Span::styled(
+            format!(" {} {} ", meta.state.icon(), meta.state),
+            theme::state_pill(meta.state),
+        ),
+    ];
+    if let Some(pr) = pr_badge(app, wt) {
+        badges.push(Span::raw("  "));
+        badges.extend(pr);
+    }
+    if let Some(claude) = claude_badge(app, &wt.info.key) {
+        badges.push(Span::raw("  "));
+        badges.push(claude);
+    }
+    let name_room = width.saturating_sub(spans_width(&badges)).max(1);
+    let mut title = vec![Span::styled(
+        truncate(&wt.display_name(), name_room).into_owned(),
+        theme::heading(),
+    )];
+    title.extend(badges);
+
+    let purpose = if meta.purpose.is_empty() {
+        hint("press e to describe this worktree")
+    } else {
+        Line::raw(meta.purpose.clone())
+    };
+    let mut out = vec![Line::from(title), purpose];
+    out.extend(markers(wt, meta));
     out
 }
 
@@ -81,7 +99,7 @@ fn markers(wt: &Worktree, meta: &WorktreeMeta) -> Option<Line<'static>> {
     let mut spans = Vec::new();
     let mut push = |text: String, style| {
         if !spans.is_empty() {
-            spans.push(Span::raw("  "));
+            spans.push(Span::styled(" · ", theme::dim()));
         }
         spans.push(Span::styled(text, style));
     };
@@ -110,6 +128,11 @@ fn markers(wt: &Worktree, meta: &WorktreeMeta) -> Option<Line<'static>> {
     (!spans.is_empty()).then(|| Line::from(spans))
 }
 
+/// A blank line, then the `Title ───` heading.
+pub(super) fn heading(title: &str, width: usize) -> [Line<'static>; 2] {
+    [Line::default(), section(title, width)]
+}
+
 /// `label     value…` line.
 fn field(label: &str, value: Vec<Span<'static>>) -> Line<'static> {
     let mut spans = vec![Span::styled(
@@ -120,11 +143,12 @@ fn field(label: &str, value: Vec<Span<'static>>) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Path, branch/HEAD, upstream, status and dates.
+/// Git section: path, branch/HEAD, upstream, status, pull request, merge.
 fn facts(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Line<'static>> {
     let path = display_path(&wt.info.path, app.path_ctx.home.as_deref());
     let path = truncate_start(&path, width.saturating_sub(LABEL_WIDTH)).into_owned();
-    let mut out = vec![field("path", vec![Span::raw(path)])];
+    let mut out = heading("Git", width).to_vec();
+    out.push(field("path", vec![Span::raw(path)]));
     out.push(field("branch", branch_spans(wt)));
 
     if let Some(status) = wt.snapshot.ready().map(|s| &s.status) {
@@ -144,21 +168,6 @@ fn facts(app: &App, wt: &Worktree, meta: &WorktreeMeta, width: usize) -> Vec<Lin
         out.push(field("merged", spans));
     }
 
-    let mut dates = Vec::new();
-    if let Some(ts) = meta.created_at {
-        dates.push(Span::styled("created ", theme::dim()));
-        dates.push(Span::raw(timefmt::date(ts)));
-    }
-    if let Some(ts) = meta.updated_at {
-        if !dates.is_empty() {
-            dates.push(Span::styled(" · ", theme::dim()));
-        }
-        dates.push(Span::styled("updated ", theme::dim()));
-        dates.push(Span::raw(timefmt::date(ts)));
-    }
-    if !dates.is_empty() {
-        out.push(field("meta", dates));
-    }
     out
 }
 
@@ -301,21 +310,18 @@ fn claude_section(app: &App, wt: &Worktree, width: usize) -> Vec<Line<'static>> 
     let run = match app.claude_status(&wt.info.key) {
         None => return Vec::new(),
         Some(ClaudeStatus::Starting) => {
-            return vec![
-                Line::default(),
-                Line::from(vec![
-                    Span::styled("Claude  ", theme::heading()),
-                    Span::styled(
-                        format!("{} starting…", theme::spinner(app.tick)),
-                        theme::claude(RunState::Running),
-                    ),
-                ]),
-            ];
+            let mut out = heading("Claude", width).to_vec();
+            out.push(Line::styled(
+                format!("{} starting…", theme::spinner(app.tick)),
+                theme::claude(RunState::Running),
+            ));
+            return out;
         }
         Some(ClaudeStatus::Run(run)) => run,
     };
     let value_width = width.saturating_sub(LABEL_WIDTH);
-    let mut out = vec![Line::default(), claude_status_line(app, run)];
+    let mut out = heading("Claude", width).to_vec();
+    out.push(Line::from(claude_status_spans(app, run)));
     out.push(field(
         "prompt",
         vec![Span::raw(
@@ -374,19 +380,16 @@ fn claude_section(app: &App, wt: &Worktree, width: usize) -> Vec<Line<'static>> 
     out
 }
 
-/// `Claude  ✻ done · 4m 12s · 12 turns · $0.43`.
-pub(super) fn claude_status_line(app: &App, run: &ClaudeRun) -> Line<'static> {
-    let mut spans = vec![
-        Span::styled("Claude  ", theme::heading()),
-        Span::styled(
-            format!(
-                "{} {}",
-                theme::claude_glyph(run.state, app.tick),
-                run.state.label()
-            ),
-            theme::claude(run.state),
+/// `✻ done · 4m 12s · 12 turns · $0.43 · 2m ago`.
+pub(super) fn claude_status_spans(app: &App, run: &ClaudeRun) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(
+        format!(
+            "{} {}",
+            theme::claude_glyph(run.state, app.tick),
+            run.state.label()
         ),
-    ];
+        theme::claude(run.state),
+    )];
     let mut facts = run.summary_facts(app.now);
     if run.state.is_finished()
         && let Some(finished) = run.finished_at
@@ -402,37 +405,42 @@ pub(super) fn claude_status_line(app: &App, run: &ClaudeRun) -> Line<'static> {
         spans.push(Span::styled(" · ", theme::dim()));
         spans.push(Span::styled(fact, theme::dim()));
     }
-    Line::from(spans)
+    spans
 }
 
-/// Purpose, tags, link and notes.
-fn about(meta: &WorktreeMeta) -> Vec<Line<'static>> {
-    let mut out = vec![Line::default()];
-    out.push(Line::styled("Purpose", theme::heading()));
-    if meta.purpose.is_empty() {
-        out.push(hint("press e to describe this worktree"));
-    } else {
-        out.push(Line::raw(meta.purpose.clone()));
-    }
+/// Metadata section (tags, link, dates; left out when all are unset), then
+/// the notes.
+fn about(meta: &WorktreeMeta, width: usize) -> Vec<Line<'static>> {
+    let mut fields = Vec::new();
     if !meta.tags.is_empty() {
+        let pad = if theme::tinted() { " " } else { "" };
         let mut spans = Vec::new();
         for tag in &meta.tags {
             if !spans.is_empty() {
                 spans.push(Span::raw(" "));
             }
-            spans.push(Span::styled(format!("#{tag}"), theme::tag()));
+            spans.push(Span::styled(format!("{pad}#{tag}{pad}"), theme::tag_chip()));
         }
-        out.push(field("tags", spans));
+        fields.push(field("tags", spans));
     }
     if let Some(link) = meta.link.as_ref().filter(|l| !l.is_empty()) {
-        out.push(field(
+        fields.push(field(
             "link",
             vec![Span::styled(link.clone(), theme::link())],
         ));
     }
+    for (label, ts) in [("created", meta.created_at), ("updated", meta.updated_at)] {
+        if let Some(ts) = ts {
+            fields.push(field(label, vec![Span::raw(timefmt::date(ts))]));
+        }
+    }
+    let mut out = Vec::new();
+    if !fields.is_empty() {
+        out.extend(heading("Metadata", width));
+        out.extend(fields);
+    }
 
-    out.push(Line::default());
-    out.push(Line::styled("Notes", theme::heading()));
+    out.extend(heading("Notes", width));
     if meta.notes.trim().is_empty() {
         out.push(hint("press N to add notes"));
     } else {
@@ -459,11 +467,10 @@ fn snapshot_sections(app: &App, wt: &Worktree, width: usize) -> Vec<Line<'static
     };
     let mut out = Vec::new();
     if !snap.status.files.is_empty() {
-        out.push(Line::default());
-        out.push(Line::from(vec![
-            Span::styled("Changes ", theme::heading()),
-            Span::styled(format!("({})", snap.status.change_count()), theme::dim()),
-        ]));
+        out.extend(heading(
+            &format!("Changes ({})", snap.status.change_count()),
+            width,
+        ));
         out.extend(
             snap.status
                 .files
@@ -477,8 +484,7 @@ fn snapshot_sections(app: &App, wt: &Worktree, width: usize) -> Vec<Line<'static
         }
     }
 
-    out.push(Line::default());
-    out.push(Line::styled("Recent commits", theme::heading()));
+    out.extend(heading("Recent commits", width));
     if snap.commits.is_empty() {
         out.push(hint("no commits yet"));
     }
@@ -668,14 +674,13 @@ mod tests {
     }
 
     #[test]
-    fn title_has_state_badge() {
+    fn hero_has_state_pill() {
         let app = test_support::app();
         let meta = WorktreeMeta {
             state: WorkState::Paused,
             ..WorktreeMeta::default()
         };
-        let t = title(&app.worktrees[0], &meta);
-        let joined: String = t.spans.iter().map(|s| s.content.to_string()).collect();
+        let joined = text(&hero(&app, &app.worktrees[0], &meta, 60));
         assert!(
             joined.contains("main") && joined.contains("‖ paused"),
             "{joined}"
@@ -693,7 +698,8 @@ mod tests {
             80,
         ));
         for needle in [
-            "Claude  ✻ done · 3m 12s · 12 turns · $0.43 · just now",
+            "Claude ───",
+            "✻ done · 3m 12s · 12 turns · $0.43 · just now",
             "prompt    Make the login flow",
             "  Result line 1",
             "  Result line 8",

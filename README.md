@@ -218,6 +218,7 @@ wt config --default > "$(wt config --path)"
 | `claude_command` | `"claude --permission-mode auto"` | Claude Code command for `c` / `C`, may include arguments. `wt` appends `-p --output-format stream-json --verbose` for headless runs. |
 | `github_refresh_secs` | `120` | Seconds between PR/CI refreshes through `gh`; `0` disables. Off automatically without `gh`, a remote or a login. |
 | `merge_style` | `"merge"` | Local merges (`m`, `wt merge`, review accept without a remote): `"merge"` (always a merge commit), `"ff"` (fast-forward only) or `"squash"`. |
+| `theme` | `"auto"` | TUI colours: `"auto"` (Catppuccin Mocha or Latte in truecolor terminals, picked from the terminal's background; the terminal's ANSI colours elsewhere), `"dark"`, `"light"` or `"ansi"`. `NO_COLOR` turns colours off. |
 | `notify_command` | `""` | Shell command run when a headless Claude run ends — even after `wt` has exited. `$WT_WORKTREE` and `$WT_EXIT_CODE` are set. |
 | `commit_instructions` | `""` | Style instructions for the commit messages `wt` writes (review accept, merging uncommitted changes). When set, Claude (`claude_command`) writes each message from the staged diff, with these instructions in its system prompt. Empty: the worktree's purpose. See [Messages in your style](#messages-in-your-style). |
 | `pr_instructions` | `""` | Style instructions for the pull requests `wt` opens. When set, Claude writes the title and description from the branch's commits and diff. Empty: the purpose as title, the Claude prompt and summary as description. |

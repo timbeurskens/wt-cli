@@ -16,10 +16,10 @@ use crossterm::execute;
 
 use crate::app::{App, AppInit, Effect, Msg};
 use crate::claude;
-use crate::config::Config;
+use crate::config::{Config, ThemeChoice};
 use crate::timefmt;
 use crate::tui::Tui;
-use crate::ui::{self, UiState};
+use crate::ui::{self, Theme, UiState};
 use crate::worker::Worker;
 use crate::workspace::Workspace;
 
@@ -36,6 +36,18 @@ pub struct RunOptions {
     pub start_dir: PathBuf,
     /// Effective configuration.
     pub config: Config,
+}
+
+/// The theme for this terminal; asks it for its background colour (before
+/// raw mode is entered) only when that decides the theme.
+fn detect_theme(choice: ThemeChoice) -> Theme {
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let truecolor = std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit");
+    Theme::resolve(choice, no_color, truecolor, || {
+        terminal_colorsaurus::theme_mode(terminal_colorsaurus::QueryOptions::default())
+            .ok()
+            .map(|mode| mode == terminal_colorsaurus::ThemeMode::Dark)
+    })
 }
 
 /// Run the TUI until the user quits. Returns the worktree path chosen with
@@ -61,6 +73,7 @@ pub fn run(options: RunOptions) -> anyhow::Result<Option<PathBuf>> {
 
     let (tx, rx) = mpsc::channel();
     let worker = Worker::new(workspace.repo.clone(), &workspace.config, tx);
+    ui::set_theme(detect_theme(workspace.config.theme));
     let tui = Tui::new().context("failed to initialise the terminal")?;
     let mut runtime = Runtime {
         app,

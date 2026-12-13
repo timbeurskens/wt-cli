@@ -1,25 +1,29 @@
-//! Worktree list pane: one dense row per entry of `App::view`.
+//! Worktree list pane: one two-line card per entry of `App::view`.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
-use ratatui::style::Style;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, HighlightSpacing, List, ListItem, Paragraph, Wrap};
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, HighlightSpacing, List, ListItem};
 use unicode_width::UnicodeWidthStr;
 
-use super::{UiState, claude_badge, git_badges, pr_badge, spans_width, theme, truncate};
+use super::{
+    UiState, claude_badge, git_badges, pane_block, pr_badge, render_empty_state, spans_width,
+    theme, truncate,
+};
 use crate::app::App;
 use crate::model::Worktree;
 use crate::timefmt;
 
-/// Highlight symbol in front of the selected row.
-const HIGHLIGHT_SYMBOL: &str = "› ";
-/// Columns taken by `pin icon␣` before the name.
+/// Lines per card: name and badges, then the purpose.
+pub(super) const ROW_HEIGHT: u16 = 2;
+/// Bar in front of both lines of the selected card.
+const HIGHLIGHT_SYMBOL: &str = "▌ ";
+/// Columns taken by `pin icon␣` before the name; the purpose is indented
+/// to line up with the name.
 const PREFIX_WIDTH: usize = 4;
 /// The name keeps at least this many columns before badges are dropped.
 const MIN_NAME_WIDTH: usize = 12;
-/// Purpose is only shown when at least this many columns are free.
-const MIN_PURPOSE_WIDTH: usize = 6;
 /// Activity column width (`11mo` is the longest `timefmt::relative` output).
 const AGE_WIDTH: usize = 4;
 
@@ -50,7 +54,12 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState,
         .iter()
         .filter_map(|&idx| app.worktrees.get(idx))
         .enumerate()
-        .map(|(pos, wt)| ListItem::new(row(app, wt, row_width, selected == Some(pos))))
+        .map(|(pos, wt)| {
+            ListItem::new(Text::from(vec![
+                row(app, wt, row_width, selected == Some(pos)),
+                purpose_line(app, wt, row_width),
+            ]))
+        })
         .collect();
     // Keep the ListState in range if `view` referenced missing worktrees.
     if selected.is_some_and(|s| s >= items.len()) {
@@ -59,72 +68,53 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, ui: &mut UiState,
 
     let list = List::new(items)
         .block(block)
-        .highlight_style(theme::selected())
-        .highlight_symbol(HIGHLIGHT_SYMBOL)
+        .highlight_style(theme::row_selected())
+        .highlight_symbol(Line::styled(
+            HIGHLIGHT_SYMBOL,
+            theme::selection_bar(focused),
+        ))
+        .repeat_highlight_symbol(true)
         .highlight_spacing(HighlightSpacing::Always);
     frame.render_stateful_widget(list, area, &mut ui.list);
 }
 
-/// Bordered pane with a `Worktrees n/total` title.
+/// Pane titled `Worktrees n/total`.
 fn block(app: &App, focused: bool) -> Block<'static> {
-    let border = if focused {
-        theme::border_focus()
-    } else {
-        theme::border()
-    };
     let count = if app.view.len() == app.worktrees.len() {
         format!("{} ", app.worktrees.len())
     } else {
         format!("{}/{} ", app.view.len(), app.worktrees.len())
     };
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(border)
-        .title(Line::from(vec![
-            Span::styled(" Worktrees ", theme::heading()),
-            Span::styled(count, theme::dim()),
-        ]))
+    pane_block(Line::from(vec![
+        Span::styled(" Worktrees ", theme::pane_title(focused)),
+        Span::styled(count, theme::dim()),
+    ]))
 }
 
-/// Centered message shown when the view is empty.
+/// Centred placeholder shown when the view is empty.
 fn render_empty(frame: &mut Frame, inner: Rect, app: &App) {
     let filter = app.filter.value();
-    let line = if app.loading && app.worktrees.is_empty() {
-        Line::from(vec![
-            Span::styled(theme::spinner(app.tick), theme::key()),
-            Span::styled(" Loading worktrees…", theme::dim()),
-        ])
+    let glyph = Span::styled("◇", theme::dim());
+    if app.loading && app.worktrees.is_empty() {
+        let spinner = Span::styled(theme::spinner(app.tick), theme::key());
+        render_empty_state(frame, inner, spinner, "Loading worktrees…", None);
     } else if !filter.is_empty() {
-        Line::styled(format!("No worktrees match '{filter}'"), theme::dim())
+        let message = format!("No worktrees match '{filter}'");
+        render_empty_state(frame, inner, glyph, &message, Some(("esc", "clear")));
     } else if app.hide_done && !app.worktrees.is_empty() {
-        Line::styled(
-            "All worktrees are done — press H to show them",
-            theme::dim(),
-        )
+        let message = "All worktrees are done";
+        render_empty_state(frame, inner, glyph, message, Some(("H", "show them")));
     } else {
-        Line::styled("No worktrees", theme::dim())
-    };
-    let area = inner.centered_vertically(Constraint::Length(1));
-    frame.render_widget(
-        Paragraph::new(line).centered().wrap(Wrap { trim: true }),
-        area,
-    );
+        let message = "No worktrees";
+        render_empty_state(frame, inner, glyph, message, Some(("n", "new worktree")));
+    }
 }
 
-/// One list row: `★ ● name  purpose ……… +1 ~2 ↑3 🔒  3h`.
-///
-/// `selected` rows drop per-span colours so the reversed highlight forms a
-/// clean bar (fuzzy-match highlighting is kept).
+/// First line of a card: `★ ● name ……… +1 ~2 ↑3 🔒  3h`; the name is bold
+/// when `selected`.
 fn row(app: &App, wt: &Worktree, width: usize, selected: bool) -> Line<'static> {
     let meta = app.meta_of(&wt.info.key);
-    let paint = |style: Style| if selected { Style::new() } else { style };
-
     let mut right = right_badges(app, wt);
-    if selected {
-        for span in &mut right {
-            span.style = Style::new();
-        }
-    }
     let mut right_w = spans_width(&right);
     let full_name = wt.display_name();
     if PREFIX_WIDTH + full_name.width().min(MIN_NAME_WIDTH) + 1 + right_w > width {
@@ -135,7 +125,7 @@ fn row(app: &App, wt: &Worktree, width: usize, selected: bool) -> Line<'static> 
 
     let mut spans = vec![
         if meta.pinned {
-            Span::styled("★", paint(theme::pin()))
+            Span::styled("★", theme::pin())
         } else {
             Span::raw(" ")
         },
@@ -145,25 +135,20 @@ fn row(app: &App, wt: &Worktree, width: usize, selected: bool) -> Line<'static> 
     ];
     let name_room = width.saturating_sub(PREFIX_WIDTH + right_room);
     let name = truncate(&full_name, name_room).into_owned();
-    let name_style = if wt.info.prunable.is_some() {
+    let mut name_style = if wt.info.prunable.is_some() {
         theme::dim()
     } else {
-        theme::bold()
+        Style::new()
     };
+    if selected {
+        name_style = name_style.add_modifier(Modifier::BOLD);
+    }
     spans.extend(highlighted(
         &name,
         &full_name,
         app.filter.value(),
-        paint(name_style),
+        name_style,
     ));
-
-    let used = PREFIX_WIDTH + name.width();
-    let free = width.saturating_sub(used + right_room);
-    if !meta.purpose.is_empty() && free >= MIN_PURPOSE_WIDTH {
-        let purpose = truncate(&meta.purpose, free - 2).into_owned();
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(purpose, paint(theme::dim())));
-    }
 
     if right_w > 0 {
         let pad = width.saturating_sub(spans_width(&spans) + right_w);
@@ -171,6 +156,27 @@ fn row(app: &App, wt: &Worktree, width: usize, selected: bool) -> Line<'static> 
         spans.extend(right);
     }
     Line::from(spans)
+}
+
+/// Second line of a card: the purpose, muted and lined up with the name, or
+/// a placeholder so cards keep their shape.
+fn purpose_line(app: &App, wt: &Worktree, width: usize) -> Line<'static> {
+    let meta = app.meta_of(&wt.info.key);
+    let room = width.saturating_sub(PREFIX_WIDTH);
+    let indent = " ".repeat(PREFIX_WIDTH.min(width));
+    if meta.purpose.is_empty() {
+        return Line::from(vec![
+            Span::raw(indent),
+            Span::styled(
+                truncate("no purpose", room).into_owned(),
+                theme::dim().add_modifier(Modifier::ITALIC),
+            ),
+        ]);
+    }
+    Line::from(vec![
+        Span::raw(indent),
+        Span::styled(truncate(&meta.purpose, room).into_owned(), theme::label()),
+    ])
 }
 
 /// Right-aligned part of a row: Claude badge, git badges, lock/prunable

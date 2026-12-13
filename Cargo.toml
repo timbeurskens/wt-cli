@@ -20,6 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
+catppuccin = { version = "2.9.1", default-features = false }
 clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4"
 crossterm = { version = "0.29.0", default-features = false, features = ["bracketed-paste", "events", "osc52"] }
@@ -40,6 +41,7 @@ serde_json = "1.0.154"
 shell-words = "1.1.1"
 shellexpand = "3.1.2"
 tempfile = "3.27.0"
+terminal-colorsaurus = "1.0.3"
 thiserror = "2.0.21"
 toml = "1.2.3"
 tui-input = "0.15.5"

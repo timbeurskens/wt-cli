@@ -6,11 +6,11 @@ use std::borrow::Cow;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::{Padding, Paragraph};
 
-use super::{WIDE_LAYOUT_MIN_WIDTH, detail, fitting_hints, hint_line, theme, truncate};
+use super::{WIDE_LAYOUT_MIN_WIDTH, detail, pad_to, pane_block, section, theme, truncate};
 use crate::app::{App, RESULT_LINES, ReviewMouse, ReviewView};
 use crate::claude;
 use crate::model::{Load, WorktreeKey};
@@ -83,14 +83,15 @@ pub(super) fn render(
     view: &ReviewView,
     panes: &mut ReviewPanes,
 ) {
+    // The panes overlap by one cell so they share the divider.
     let split = [Constraint::Percentage(40), Constraint::Fill(1)];
     let [summary, diff] = if area.width >= WIDE_LAYOUT_MIN_WIDTH {
-        area.layout(&Layout::horizontal(split))
+        area.layout(&Layout::horizontal(split).spacing(-1))
     } else {
-        area.layout(&Layout::vertical(split))
+        area.layout(&Layout::vertical(split).spacing(-1))
     };
     render_summary(frame, summary, app, view, panes);
-    render_diff(frame, diff, app, view, panes);
+    render_diff(frame, diff, view, panes);
 }
 
 /// The run, the commits and the change summary, the selected row marked.
@@ -106,19 +107,23 @@ fn render_summary(
         .iter()
         .position(|k| k == &view.key)
         .map_or_else(String::new, |i| format!("{}/{} ", i + 1, queue.len()));
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border_focus())
-        .title(Line::from(vec![
-            Span::styled(" Review ", theme::heading()),
-            Span::styled(position, theme::dim()),
-            Span::styled(format!("{} ", view.name), theme::bold()),
-        ]));
+    let block = pane_block(Line::from(vec![
+        Span::styled(" Review ", theme::pane_title(true)),
+        Span::styled(position, theme::dim()),
+        Span::styled(format!("{} ", view.name), theme::bold()),
+    ]))
+    .padding(Padding::horizontal(1));
     let inner = block.inner(area);
     let height = usize::from(inner.height);
-    let (mut lines, first_row) = summary_lines(app, view, usize::from(inner.width));
+    let width = usize::from(inner.width);
+    let (mut lines, first_row) = summary_lines(app, view, width);
     if let Some(line) = view.selected.and_then(|i| lines.get_mut(first_row + i)) {
-        *line = std::mem::take(line).patch_style(theme::selected());
+        let mut selected = std::mem::take(line);
+        if let Some(gutter) = selected.spans.first_mut() {
+            *gutter = Span::styled("▌ ", theme::selection_bar(true));
+        }
+        *line =
+            pad_to(selected, width).patch_style(theme::row_selected().add_modifier(Modifier::BOLD));
     }
 
     if panes.entry.as_ref() != Some(&view.key) {
@@ -146,47 +151,21 @@ fn render_summary(
 }
 
 /// The line diff, or the selected row's part of it.
-fn render_diff(
-    frame: &mut Frame,
-    area: Rect,
-    app: &App,
-    view: &ReviewView,
-    panes: &mut ReviewPanes,
-) {
-    let accept = if app.has_remote {
-        "publish PR"
-    } else {
-        "merge"
-    };
-    let hints = [
-        ("a", accept),
-        ("m", "merge into…"),
-        ("c", "follow up"),
-        ("x", "dismiss"),
-        ("d", "discard"),
-        ("n/p", "next/prev"),
-    ];
-    let mut bottom = hint_line(&fitting_hints(
-        &hints,
-        usize::from(area.width).saturating_sub(4),
-    ));
-    bottom.spans.push(Span::raw(" "));
+fn render_diff(frame: &mut Frame, area: Rect, view: &ReviewView, panes: &mut ReviewPanes) {
     let diff = view.diff.ready();
     let title = diff_title(diff, view.selected);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme::border())
-        .title(Span::styled(
-            format!(
-                " {} ",
-                truncate(&title, usize::from(area.width).saturating_sub(4))
-            ),
-            theme::heading(),
-        ))
-        .title_bottom(bottom.right_aligned());
+    let block = pane_block(Line::styled(
+        format!(
+            " {} ",
+            truncate(&title, usize::from(area.width).saturating_sub(4))
+        ),
+        theme::pane_title(false),
+    ))
+    .padding(Padding::left(1));
     let inner = block.inner(area);
     panes.diff = inner;
     let visible = usize::from(inner.height);
+    let width = usize::from(inner.width);
     let (mut scroll, mut max) = (0, 0);
     let shown: Vec<Line> = match (diff, &view.excerpt) {
         (Some(diff), Some(excerpt)) if excerpt.ranges.is_empty() => {
@@ -206,7 +185,7 @@ fn render_diff(
                 .flat_map(|r| diff.patch.get(r.clone()).unwrap_or_default())
                 .skip(scroll)
                 .take(visible)
-                .map(|l| patch_line(l))
+                .map(|l| pad_to(patch_line(l), width))
                 .collect()
         }
         (Some(diff), None) => {
@@ -223,7 +202,7 @@ fn render_diff(
                 .get(scroll..)
                 .unwrap_or_default()
                 .iter()
-                .map(|l| patch_line(l))
+                .map(|l| pad_to(patch_line(l), width))
                 .chain(trailer)
                 .take(visible)
                 .collect()
@@ -261,9 +240,18 @@ fn patch_line(line: &str) -> Line<'_> {
     Line::styled(text, theme::diff_line(line))
 }
 
-/// The summary pane's lines: the run's prompt and result, the changes
-/// line, commits and the change summary; plus the index of the line that
-/// holds the first change-summary row.
+/// Start a `Title ───` section, after a blank line unless it is the first.
+fn push_section(out: &mut Vec<Line<'static>>, title: &str, width: usize) {
+    if !out.is_empty() {
+        out.push(Line::default());
+    }
+    out.push(section(title, width));
+}
+
+/// The summary pane's lines: the Claude section (status, prompt, result),
+/// the Changes section (counts and commits) and the Entities section (the
+/// change summary as a tree); plus the index of the line that holds the
+/// first change-summary row.
 pub(super) fn summary_lines(
     app: &App,
     view: &ReviewView,
@@ -271,7 +259,8 @@ pub(super) fn summary_lines(
 ) -> (Vec<Line<'static>>, usize) {
     let mut out = Vec::new();
     if let Some(run) = app.claude_of(&view.key) {
-        out.push(detail::claude_status_line(app, run));
+        push_section(&mut out, "Claude", width);
+        out.push(Line::from(detail::claude_status_spans(app, run)));
         out.push(Line::from(vec![
             Span::styled("prompt  ", theme::label()),
             Span::raw(
@@ -295,8 +284,8 @@ pub(super) fn summary_lines(
                 theme::dim(),
             ));
         }
-        out.push(Line::default());
     }
+    push_section(&mut out, "Changes", width);
     let mut first_row = out.len();
     match &view.diff {
         Load::Pending => out.push(Line::from(vec![
@@ -306,9 +295,13 @@ pub(super) fn summary_lines(
         Load::Failed(e) => out.push(Line::styled(format!("✗ {e}"), theme::error())),
         Load::Ready(diff) => {
             out.extend(diff_header(app, diff, width));
+            let summary = &diff.semantic;
+            if !summary.is_empty() || summary.unavailable.is_some() {
+                push_section(&mut out, "Entities", width);
+            }
             // The counts line comes first.
             first_row = out.len() + 1;
-            out.extend(entity_lines(&diff.semantic, width));
+            out.extend(entity_lines(summary, width));
         }
     }
     (out, first_row)
@@ -324,8 +317,8 @@ fn diff_header(app: &App, diff: &ReviewDiff, width: usize) -> Vec<Line<'static>>
         return out;
     }
     let mut summary = vec![
-        Span::styled("changes ", theme::label()),
-        Span::styled(format!("vs {}", diff.base), theme::branch()),
+        Span::styled("vs ", theme::label()),
+        Span::styled(diff.base.clone(), theme::branch()),
         Span::styled(" · ", theme::dim()),
         Span::raw(format!(
             "{} file{}",
@@ -362,12 +355,14 @@ fn diff_header(app: &App, diff: &ReviewDiff, width: usize) -> Vec<Line<'static>>
 }
 
 /// The change summary: a counts line, then one line per row of
-/// [`SemanticSummary::rows`], then the note when it is unavailable.
+/// [`SemanticSummary::rows`] (files with their entities as a tree, each
+/// behind a two-column gutter for the selection bar), then the note when it
+/// is unavailable.
 fn entity_lines(summary: &SemanticSummary, width: usize) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     if !summary.is_empty() {
         let counts = summary.counts();
-        let mut line = vec![Span::styled("entities ", theme::label())];
+        let mut line = Vec::new();
         for (n, glyph, style) in [
             (counts.added, "+", theme::clean()),
             (counts.modified, "~", theme::modified()),
@@ -375,7 +370,10 @@ fn entity_lines(summary: &SemanticSummary, width: usize) -> Vec<Line<'static>> {
             (counts.moved, "→", theme::branch()),
         ] {
             if n > 0 {
-                line.push(Span::styled(format!(" {glyph}{n}"), style));
+                if !line.is_empty() {
+                    line.push(Span::raw(" "));
+                }
+                line.push(Span::styled(format!("{glyph}{n}"), style));
             }
         }
         if counts.cosmetic > 0 {
@@ -387,7 +385,10 @@ fn entity_lines(summary: &SemanticSummary, width: usize) -> Vec<Line<'static>> {
         out.push(Line::from(line));
         for group in summary.by_file() {
             let file = group.file;
-            let mut line = vec![Span::styled(format!("  {}", file.path), theme::bold())];
+            let mut line = vec![
+                Span::raw("  "),
+                Span::styled(file.path.clone(), theme::bold()),
+            ];
             if file.regions > 0 {
                 line.push(Span::styled(
                     format!(
@@ -402,7 +403,14 @@ fn entity_lines(summary: &SemanticSummary, width: usize) -> Vec<Line<'static>> {
                 line.push(Span::styled(format!("  {label}"), theme::dim()));
             }
             out.push(Line::from(line));
-            out.extend(group.entities.iter().map(entity_line));
+            let last = group.entities.len().saturating_sub(1);
+            out.extend(
+                group
+                    .entities
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| entity_line(e, i == last)),
+            );
         }
     }
     if let Some(unavailable) = &summary.unavailable {
@@ -414,7 +422,8 @@ fn entity_lines(summary: &SemanticSummary, width: usize) -> Vec<Line<'static>> {
     out
 }
 
-fn entity_line(entity: &EntityDiff) -> Line<'static> {
+/// `  ├─ ~ function name  L1–7`; `last` closes the branch with `└─`.
+fn entity_line(entity: &EntityDiff, last: bool) -> Line<'static> {
     let glyph_style = if entity.cosmetic {
         theme::dim()
     } else {
@@ -431,7 +440,9 @@ fn entity_line(entity: &EntityDiff) -> Line<'static> {
         Style::default()
     };
     let mut spans = vec![
-        Span::styled(format!("    {} ", entity.glyph()), glyph_style),
+        Span::raw("  "),
+        Span::styled(if last { "└─ " } else { "├─ " }, theme::border()),
+        Span::styled(format!("{} ", entity.glyph()), glyph_style),
         Span::styled(format!("{} ", entity.kind), theme::dim()),
         Span::styled(entity.name.clone(), name_style),
     ];

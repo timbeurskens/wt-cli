@@ -78,9 +78,9 @@ model.rs, error.rs, fuzzy.rs, timefmt.rs, shell.rs, fsutil.rs   leaf utilities
   panic on tiny or zero-sized areas — use `saturating_sub` and clamp.
 - Measure text with `unicode-width` and truncate with `unicode-truncate`,
   never with `str::len()` or byte slicing.
-- Use the shared palette and styles in `ui/theme.rs`. Stick to ANSI named
-  colours and modifiers so the UI follows the user's terminal theme; do not
-  introduce RGB colours or ad-hoc styles.
+- Use only the role-based styles in `ui/theme.rs`; never use a raw `Color`
+  outside it, and give every role an ANSI fallback (see
+  `docs/adr/0001-truecolor-theme-with-ansi-fallback.md`).
 - Reuse the existing popup, form and list helpers instead of building new
   widget scaffolding.
 
