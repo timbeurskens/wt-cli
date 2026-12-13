@@ -530,14 +530,19 @@ fn faded(role: Role, percent: u16) -> Style {
 }
 
 /// Style of one line of a unified diff; added and removed lines are also
-/// tinted green / red in truecolor themes.
-pub fn diff_line(line: &str) -> Style {
+/// tinted green / red in truecolor themes. `muted` (a line outside the
+/// selected entity) dims every line but the file and hunk headings.
+pub fn diff_line(line: &str, muted: bool) -> Style {
     if line.starts_with("diff --git") {
         heading()
-    } else if line.starts_with("+++") || line.starts_with("---") || line.starts_with("index ") {
-        dim()
     } else if line.starts_with("@@") {
         fg(Role::Accent)
+    } else if muted
+        || line.starts_with("+++")
+        || line.starts_with("---")
+        || line.starts_with("index ")
+    {
+        dim()
     } else if line.starts_with('+') {
         fg(Role::Success).patch(faded(Role::Success, DIFF_TINT))
     } else if line.starts_with('-') {

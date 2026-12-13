@@ -66,6 +66,25 @@ pub struct Excerpt {
     pub ranges: Vec<Range<usize>>,
     /// Total number of lines in `ranges`.
     pub lines: usize,
+    /// Sorted `patch` lines inside an entity's own line ranges; empty for a
+    /// file.
+    pub focus: Vec<usize>,
+}
+
+impl Excerpt {
+    /// Patch line `index` lies inside the entity.
+    pub fn in_focus(&self, index: usize) -> bool {
+        self.focus.binary_search(&index).is_ok()
+    }
+
+    /// Line of the excerpt (counting through `ranges`) where the focus starts.
+    pub fn focus_start(&self) -> Option<usize> {
+        let first = *self.focus.first()?;
+        self.ranges
+            .iter()
+            .flat_map(Clone::clone)
+            .position(|i| i == first)
+    }
 }
 
 impl ReviewDiff {
@@ -186,6 +205,7 @@ fn overlaps((start, count): (usize, usize), (a, b): (usize, usize)) -> bool {
 pub fn excerpt(diff: &ReviewDiff, row: SummaryRow) -> Excerpt {
     let summary = &diff.semantic;
     let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut focus = Vec::new();
     match row {
         SummaryRow::File(i) => {
             if let Some(file) = summary.files.get(i) {
@@ -201,12 +221,11 @@ pub fn excerpt(diff: &ReviewDiff, row: SummaryRow) -> Excerpt {
             if let Some(e) = summary.entities.get(i) {
                 let old_file = e.old_file.as_deref().unwrap_or(&e.file);
                 for section in &diff.sections {
+                    let new = e.lines.filter(|_| section.path == e.file);
+                    let old = e.old_lines.filter(|_| section.old_path == old_file);
                     let mut chosen = section.hunks.iter().filter(|h| {
-                        let new =
-                            section.path == e.file && e.lines.is_some_and(|r| overlaps(h.new, r));
-                        let old = section.old_path == old_file
-                            && e.old_lines.is_some_and(|r| overlaps(h.old, r));
-                        new || old
+                        new.is_some_and(|r| overlaps(h.new, r))
+                            || old.is_some_and(|r| overlaps(h.old, r))
                     });
                     if let Some(first) = chosen.next() {
                         let header_end = section
@@ -214,8 +233,10 @@ pub fn excerpt(diff: &ReviewDiff, row: SummaryRow) -> Excerpt {
                             .first()
                             .map_or(first.lines.start, |h| h.lines.start);
                         ranges.push(section.lines.start..header_end);
-                        ranges.push(first.lines.clone());
-                        ranges.extend(chosen.map(|h| h.lines.clone()));
+                        for hunk in std::iter::once(first).chain(chosen) {
+                            ranges.push(hunk.lines.clone());
+                            hunk_focus(&diff.patch, hunk, new, old, &mut focus);
+                        }
                     }
                 }
             }
@@ -231,6 +252,42 @@ pub fn excerpt(diff: &ReviewDiff, row: SummaryRow) -> Excerpt {
     Excerpt {
         lines: merged.iter().map(ExactSizeIterator::len).sum(),
         ranges: merged,
+        focus,
+    }
+}
+
+/// Add the lines of `hunk` inside an entity to `focus`: added lines by their
+/// number in `new`, removed lines by theirs in `old`, context lines by
+/// either. Both ranges are 1-based and inclusive.
+fn hunk_focus(
+    patch: &[String],
+    hunk: &PatchHunk,
+    new: Option<(usize, usize)>,
+    old: Option<(usize, usize)>,
+    focus: &mut Vec<usize>,
+) {
+    let within =
+        |n: usize, range: Option<(usize, usize)>| range.is_some_and(|(a, b)| (a..=b).contains(&n));
+    let (mut old_line, mut new_line) = (hunk.old.0, hunk.new.0);
+    for index in hunk.lines.start + 1..hunk.lines.end {
+        let line = patch.get(index).map_or("", String::as_str);
+        let (on_old, on_new) = match line.as_bytes().first() {
+            Some(b'+') => (false, true),
+            Some(b'-') => (true, false),
+            // `\ No newline at end of file` belongs to the line before it.
+            Some(b'\\') => {
+                if focus.last() == Some(&(index - 1)) {
+                    focus.push(index);
+                }
+                continue;
+            }
+            _ => (true, true),
+        };
+        if on_old && within(old_line, old) || on_new && within(new_line, new) {
+            focus.push(index);
+        }
+        old_line += usize::from(on_old);
+        new_line += usize::from(on_new);
     }
 }
 
@@ -837,7 +894,8 @@ Binary files a/my logo.png and b/my logo.png differ
             excerpt(&d, SummaryRow::File(2)),
             Excerpt {
                 ranges: vec![0..13],
-                lines: 13
+                lines: 13,
+                focus: Vec::new(),
             }
         );
         assert_eq!(excerpt(&d, SummaryRow::File(0)).ranges, [29..31]);
@@ -850,9 +908,53 @@ Binary files a/my logo.png and b/my logo.png differ
             excerpt(&d, SummaryRow::Entity(0)),
             Excerpt {
                 ranges: vec![0..4, 8..13],
-                lines: 9
+                lines: 9,
+                focus: vec![11, 12],
             }
         );
+    }
+
+    #[test]
+    fn focus_follows_each_side_of_the_entity() {
+        // New lines 10–11: the context line `a` and the added `c`, not `d`.
+        let d = with_entity(indexed(), entity_at("src/a.rs", Some((10, 11)), None, None));
+        let e = excerpt(&d, SummaryRow::Entity(0));
+        assert_eq!(e.focus, [9, 11]);
+        assert!(e.in_focus(9) && !e.in_focus(10) && e.in_focus(11) && !e.in_focus(12));
+        // Old line 11 only: the removed `b`.
+        let d = with_entity(indexed(), entity_at("src/a.rs", None, None, Some((11, 11))));
+        assert_eq!(excerpt(&d, SummaryRow::Entity(0)).focus, [10]);
+        // Moved across files: the old side in `src/a.rs`, the new in `to.rs`.
+        let d = with_entity(
+            indexed(),
+            entity_at("to.rs", Some((5, 5)), Some("src/a.rs"), Some((1, 1))),
+        );
+        assert_eq!(excerpt(&d, SummaryRow::Entity(0)).focus, [5, 28]);
+    }
+
+    #[test]
+    fn focus_start_counts_through_the_shown_ranges() {
+        let d = with_entity(indexed(), entity_at("src/a.rs", Some((11, 12)), None, None));
+        // Header 0..4 (4 lines), then 8..13: patch line 11 is excerpt line 7.
+        assert_eq!(excerpt(&d, SummaryRow::Entity(0)).focus_start(), Some(7));
+        assert_eq!(excerpt(&d, SummaryRow::File(2)).focus_start(), None);
+    }
+
+    #[test]
+    fn no_newline_marker_stays_with_its_line() {
+        let mut d = parse_patch(
+            "diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,1 +1,1 @@
+-x
+\\ No newline at end of file
++y
+\\ No newline at end of file
+",
+        );
+        d.semantic.entities = vec![entity_at("a.rs", Some((1, 1)), None, None)];
+        assert_eq!(excerpt(&d, SummaryRow::Entity(0)).focus, [6, 7]);
     }
 
     #[test]

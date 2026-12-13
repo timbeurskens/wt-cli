@@ -150,7 +150,8 @@ fn render_summary(
     frame.render_widget(Paragraph::new(shown).block(block), area);
 }
 
-/// The line diff, or the selected row's part of it.
+/// The line diff, or the selected row's part of it with the lines inside a
+/// selected entity marked in the gutter and the rest muted.
 fn render_diff(frame: &mut Frame, area: Rect, view: &ReviewView, panes: &mut ReviewPanes) {
     let diff = view.diff.ready();
     let title = diff_title(diff, view.selected);
@@ -160,8 +161,7 @@ fn render_diff(frame: &mut Frame, area: Rect, view: &ReviewView, panes: &mut Rev
             truncate(&title, usize::from(area.width).saturating_sub(4))
         ),
         theme::pane_title(false),
-    ))
-    .padding(Padding::left(1));
+    ));
     let inner = block.inner(area);
     panes.diff = inner;
     let visible = usize::from(inner.height);
@@ -174,18 +174,22 @@ fn render_diff(frame: &mut Frame, area: Rect, view: &ReviewView, panes: &mut Rev
             } else {
                 "no line diff for this entry"
             };
-            vec![Line::styled(note, theme::dim())]
+            vec![gutter(Line::styled(note, theme::dim()), false)]
         }
         (Some(diff), Some(excerpt)) => {
             max = excerpt.lines.saturating_sub(visible);
             scroll = view.scroll.min(max);
+            let focused = !excerpt.focus.is_empty();
             excerpt
                 .ranges
                 .iter()
-                .flat_map(|r| diff.patch.get(r.clone()).unwrap_or_default())
+                .flat_map(|r| r.clone().zip(diff.patch.get(r.clone()).unwrap_or_default()))
                 .skip(scroll)
                 .take(visible)
-                .map(|l| pad_to(patch_line(l), width))
+                .map(|(i, l)| {
+                    let inside = excerpt.in_focus(i);
+                    pad_to(gutter(patch_line(l, focused && !inside), inside), width)
+                })
                 .collect()
         }
         (Some(diff), None) => {
@@ -202,8 +206,8 @@ fn render_diff(frame: &mut Frame, area: Rect, view: &ReviewView, panes: &mut Rev
                 .get(scroll..)
                 .unwrap_or_default()
                 .iter()
-                .map(|l| pad_to(patch_line(l), width))
-                .chain(trailer)
+                .map(|l| pad_to(gutter(patch_line(l, false), false), width))
+                .chain(trailer.map(|l| gutter(l, false)))
                 .take(visible)
                 .collect()
         }
@@ -212,6 +216,20 @@ fn render_diff(frame: &mut Frame, area: Rect, view: &ReviewView, panes: &mut Rev
     panes.diff_scroll = scroll;
     panes.diff_max = max;
     frame.render_widget(Paragraph::new(shown).block(block), area);
+}
+
+/// `line` behind the diff pane's one-column gutter, which holds the bar
+/// for lines inside the selected entity.
+fn gutter(mut line: Line<'_>, inside: bool) -> Line<'_> {
+    line.spans.insert(
+        0,
+        if inside {
+            Span::styled("▌", theme::selection_bar(true))
+        } else {
+            Span::raw(" ")
+        },
+    );
+    line
 }
 
 /// `line diff`, `src/a.rs` or `src/a.rs · function f`.
@@ -230,14 +248,14 @@ fn diff_title(diff: Option<&ReviewDiff>, selected: Option<usize>) -> String {
     }
 }
 
-/// A patch line, coloured by kind, tabs expanded.
-fn patch_line(line: &str) -> Line<'_> {
+/// A patch line, coloured by kind (see [`theme::diff_line`]), tabs expanded.
+fn patch_line(line: &str, muted: bool) -> Line<'_> {
     let text = if line.contains('\t') {
         Cow::Owned(line.replace('\t', "    "))
     } else {
         Cow::Borrowed(line)
     };
-    Line::styled(text, theme::diff_line(line))
+    Line::styled(text, theme::diff_line(line, muted))
 }
 
 /// Start a `Title ───` section, after a blank line unless it is the first.

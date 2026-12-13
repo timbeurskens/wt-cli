@@ -3961,6 +3961,35 @@ mod tests {
     }
 
     #[test]
+    fn selecting_an_entity_far_down_its_hunk_scrolls_to_it() {
+        let mut app = review_app();
+        ch(&mut app, 'R');
+        let mut diff = crate::ui::test_support::review_diff();
+        let added = (1..=30)
+            .map(|i| format!("+line {i}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let parsed = crate::review::parse_patch(&format!(
+            "diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -0,0 +1,30 @@\n{added}"
+        ));
+        diff.patch = parsed.patch;
+        diff.sections = parsed.sections;
+        diff.semantic.entities[0].lines = Some((20, 22));
+        feed_diff(&mut app, diff);
+        ch(&mut app, '}');
+        let view = review(&app);
+        assert_eq!(view.selected, Some(3));
+        // `+line 20` is excerpt line 23; three lines of context stay above it.
+        assert_eq!(view.scroll, 20);
+        ch(&mut app, 'j');
+        assert_eq!(
+            review(&app).scroll,
+            0,
+            "an entity near the top starts there"
+        );
+    }
+
+    #[test]
     fn mouse_selects_and_scrolls_in_the_review() {
         let mut app = loaded_review();
         app.handle_mouse(ReviewMouse::Select(2));
