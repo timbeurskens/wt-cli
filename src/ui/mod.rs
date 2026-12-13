@@ -1567,6 +1567,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn selected_entity_lines_are_barred_and_the_rest_muted() {
+        let mut app = test_support::app_with_claude();
+        app.mode = review_mode(test_support::review_selected(3));
+        let s = screen(&app, 120, 40);
+        assert!(s.contains("│▌+fn refresh() -> Result<Token> {}"), "{s}");
+        assert!(s.contains("│ -fn refresh() {}"), "{s}");
+
+        let buf = theme::with_theme(theme::Theme::Dark, || test_support::render(&app, 120, 40));
+        // Colour of the first cell of `needle` on screen; every glyph here is
+        // one column wide.
+        let text = test_support::text(&buf);
+        let fg_of = |needle: &str| {
+            let (y, row) = text
+                .lines()
+                .enumerate()
+                .find(|(_, l)| l.contains(needle))
+                .expect(needle);
+            let x = row[..row.find(needle).expect(needle)].chars().count();
+            buf[(u16::try_from(x).unwrap(), u16::try_from(y).unwrap())].fg
+        };
+        let muted = theme::with_theme(theme::Theme::Dark, theme::dim)
+            .fg
+            .expect("muted colour");
+        assert_eq!(fg_of("-fn refresh() {}"), muted, "outside the entity");
+        assert_ne!(fg_of("+fn refresh() -> Result"), muted, "inside the entity");
+
+        app.mode = review_mode(test_support::review_selected(2));
+        let s = screen(&app, 120, 40);
+        assert_eq!(
+            s.matches('▌').count(),
+            1,
+            "a file has no focus, only its row bar: {s}"
+        );
+    }
+
     fn review_mode(view: crate::app::ReviewView) -> Mode {
         Mode::Review(view)
     }

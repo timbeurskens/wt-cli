@@ -21,6 +21,8 @@ use crate::semantic::{RowId, SummaryRow};
 pub const REVIEW_PAGE: usize = PAGE * 2;
 /// Lines of Claude's result the review view shows above the diff.
 pub const RESULT_LINES: usize = 6;
+/// Lines of the diff kept above a selected entity scrolled into view.
+const FOCUS_CONTEXT: usize = 3;
 
 /// Pull requests as last fetched with `gh`.
 #[derive(Debug, Clone, Default)]
@@ -58,7 +60,8 @@ pub struct ReviewView {
 }
 
 impl ReviewView {
-    /// Select `row` (`None`: the whole line diff) and show it from the top.
+    /// Select `row` (`None`: the whole line diff) and show it from the top,
+    /// or from just above the entity when it starts more than a page down.
     fn select(&mut self, row: Option<usize>) {
         let excerpt = match (&self.diff, row) {
             (Load::Ready(diff), Some(i)) => diff
@@ -69,8 +72,12 @@ impl ReviewView {
             _ => None,
         };
         self.selected = excerpt.is_some().then_some(row).flatten();
+        self.scroll = excerpt
+            .as_ref()
+            .and_then(Excerpt::focus_start)
+            .filter(|&line| line >= PAGE)
+            .map_or(0, |line| line - FOCUS_CONTEXT);
         self.excerpt = excerpt;
-        self.scroll = 0;
     }
 
     fn rows(&self) -> Vec<SummaryRow> {

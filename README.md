@@ -272,7 +272,8 @@ without a Claude run: on one side its purpose, Claude's prompt and summary
 file, untracked ones included, with its changed entities); on the other the
 line diff against the merge base with the base branch (`default_base`) —
 committed, uncommitted and untracked work together — or the part of it the
-selected file or entity covers.
+selected file or entity covers. For an entity, the lines inside it are marked
+with a bar and the rest of its hunks muted, and the pane scrolls to it.
 
 **Review queue.** `n` / `p` step through the review queue: first every
 worktree whose Claude run has finished, oldest first, then every worktree
